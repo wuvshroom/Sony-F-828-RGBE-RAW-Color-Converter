@@ -1,6 +1,6 @@
 # Sony F-828 RGBE RAW Color Converter
 
-Windows app that converts Sony DSC-F828 RGBE `.SRF` raw files into TIFFs and other formats. It re-implements Sony's discontinued Image Data Converter SR pipeline, including its four-colour demosaic and REAL colour, matching IDC output to within 0.64/255 per pixel. It also ships DCP camera profiles so Lightroom can open F828 raws with accurate colour.
+Windows app that converts Sony DSC-F828 RGBE `.SRF` raw files into TIFFs and other formats. It re-implements Sony's discontinued Image Data Converter SR pipeline, including its four-colour demosaic and REAL colour, matching IDC output to within 0.64/255 per pixel. It also ships DCP camera profiles so Lightroom can open F828 raws with accurate colour, not yet recommended due to colour shifts.
 
 ![Sony F-828 RGBE RAW Color Converter](docs/screenshot.png)
 
@@ -116,7 +116,7 @@ Tested against IDC SR 1.1's own 16-bit TIFF exports of 11 shots, covering natura
 | Every pixel, RMS | 0.64 / 255 |
 | Flat colour, RMS | 0.10 / 255 |
 | Live preview (faster floating-point path), flat colour | 0.2 / 255 |
-| DNG with the REAL profile embedded, rendered by Adobe's DNG SDK | 0.39 / 255 median, 0.85 worst shot |
+| DNG with the REAL profile embedded, rendered by Adobe's DNG SDK | 20 / 255 median, 65 / 255 worst shot |
 
 ## Lightroom and Camera Raw profiles
 
@@ -142,24 +142,15 @@ pip install -r requirements-optional.txt   # optional: JPEG XL, OpenEXR and more
 python f828_converter.py [files or folders]
 ```
 
-## Build the .exe
-
-On Windows, from this folder:
-
-```
-build.bat
-```
-
-That creates a clean virtual environment, installs `requirements-build.txt` and runs `pyinstaller f828_converter.spec`. The result is `dist\f828_converter.exe` with both camera profiles bundled, plus `dist\f828-lightroom-profiles-v21.0.0.zip`.
-
 ## Speed
 
-A full-size export with Sony colour takes about a second on a 4-core machine. The colour processor, its output step and IDC's demosaic are compiled with [Numba](https://numba.pydata.org); the first launch compiles them in the background (about 15 seconds) and keeps them on disk for later launches. Without Numba installed the same steps run in numpy, about 4x slower, with identical output. Setting the environment variable `F828_NO_NUMBA=1` forces the numpy path, for comparing the two.
+The colour processor, its output step and IDC's demosaic are compiled with [Numba](https://numba.pydata.org); the first launch compiles them in the background (about 15 seconds) and keeps them on disk for later launches. Without Numba installed the same steps run in numpy, about 4x slower, with identical output. Setting the environment variable `F828_NO_NUMBA=1` forces the numpy path, for comparing the two.
 
 ## Known issues
 
 - Dark-to-mid flat areas are 0.2-0.5/255 low in the dominant colour on some strongly red or blue shots.
-- The camera profiles have been verified in Adobe's DNG SDK renderer, not yet inside Lightroom itself.
+- The camera profiles have been for Lightroom Classic are very much a work in progress and not recommended for use.
+- Various UI and visual consistency bugs as well some features not applying.
 
 ## License
 
