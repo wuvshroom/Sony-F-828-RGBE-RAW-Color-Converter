@@ -121,11 +121,12 @@ New in v21:
     the tools along the top). The glass bends the picture at its rim like a
     drop of water and lays a light smoke tint over the middle; the accent
     colour, tint, blur, rim strength and motion are in the Appearance menu
-    (click "F828 Converter").
-  * Every control moves on springs: switches, sliders (the knob is a droplet
-    that stretches as you drag it), section cards, menus, panels and the
-    scope. The Appearance menu or the system's reduced-motion setting turns
-    the motion off.
+    (the gear at the top right, or Ctrl+,).
+  * Every control moves on springs: switches, sliders, section cards, menus,
+    panels and the scope. Motion in the Appearance menu is Calm (things ease
+    into place, nothing overshoots), Lively (jelly springs, a droplet knob
+    that stretches as you drag it) or Off; the system's reduced-motion
+    setting also turns it off. F1 lists every keyboard shortcut.
   * New starting settings: Sony Real colour, As shot white balance, the
     edge-aware demosaic, the camera's black level, everything else off or
     neutral (highlight roll-off off). "..." in the Develop panel saves your
@@ -138,6 +139,9 @@ New in v21:
     parade or vectorscope.
   * Each Develop section has its own on / off switch and reset, undo / redo
     per image (Ctrl+Z / Ctrl+Y), and Before shows the starting settings.
+  * Sliders never wait for the picture: the quick draft and the scope are
+    worked out on threads of their own, so the window keeps up with the mouse
+    and the picture follows as fast as the computer can make it.
 
 Run:   python f828_converter.py            (or pass .SRF files / folders as arguments)
 Build: pyinstaller f828_converter.spec      (one .exe, with the profiles and the codecs installed)
@@ -155,6 +159,7 @@ import io
 import json
 import math
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -162,7 +167,7 @@ import threading
 import time
 import traceback
 import zlib
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Optional
 
 import numpy as np
@@ -200,7 +205,7 @@ def _kernel(fn):
     run in parallel); otherwise the plain function, which is then never called."""
     return numba.njit(nogil=True, cache=_NUMBA_CACHE)(fn) if HAVE_NUMBA else fn
 from PySide6.QtCore import (QByteArray, QElapsedTimer, QEvent, QObject, QPoint, QPointF, QRect,
-                          QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal, qVersion)
+                          QRectF, QSettings, QSize, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal, qVersion)
 from PySide6.QtGui import (QBrush, QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QIcon,
                          QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPalette,
                          QPen, QPixmap, QPolygonF, QRegion, QShortcut, QTransform)
@@ -208,14 +213,14 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QAbstractSpin
                              QComboBox, QDialog, QFileDialog, QFrame, QGraphicsOpacityEffect,
                              QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                              QMessageBox, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
-                             QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
+                             QStyle, QStyledItemDelegate, QToolTip, QVBoxLayout, QWidget)
 try:                                     # icons are drawn from SVG when QtSvg is there
     from PySide6.QtSvg import QSvgRenderer
 except Exception:
     QSvgRenderer = None
 
 APP_NAME = "F828 RGBE Converter"
-APP_VERSION = "21.0.0"
+APP_VERSION = "21.1.4"
 SOFTWARE_TAG = f"{APP_NAME} v{APP_VERSION}"
 RAW_EXTENSIONS = (".srf",)
 
@@ -917,17 +922,27 @@ def idc_thresholds(cam, mode=None, exposure=0.0):
     return (out[0] & 0x1ff) << 4, out[1] << 4, out[2], (out[3] << 2) | 3
 
 
+# The camera fades colour out of the deepest shadows (below luma 16, 14 in IDC) to hide
+# colour noise, and IDC moves that cut-off up with the exposure gain, so brightened shadows
+# turned grey (all of the picture below luma 154 at +5 EV). Since v21.0.6 there is no shadow
+# cut-off at all, at any exposure, in the preview and in the exact export alike; the
+# highlight fade and the edge colour kill still work as IDC's do.
+SHADOW_COLOUR_CUTOFF = False
+
+
 def dsp_suppression(cam, mode=None, exposure=0.0):
     """The colour stage's chroma suppression in deep shadows and highlights: (high knee, low
-    knee, high slope, low slope), the knees in units of 4 x the 10-bit luma."""
+    knee, high slope, low slope), the knees in units of 4 x the 10-bit luma. The low slope
+    is 0 (no shadow fade) unless SHADOW_COLOUR_CUTOFF is set."""
     st = cam.get("stage")
     if st is None:
-        return 3840.0, 256.0, 0.5, 0.5
+        return 3840.0, 256.0, 0.5, 0.5 if SHADOW_COLOUR_CUTOFF else 0.0
     if not st["sup_en"]:
         return 1e9, -1e9, 0.0, 0.0
     hi, lo = idc_thresholds(cam, mode, exposure)[:2]
     sh = st["sup_hi_sh"]
-    return float(hi), float(lo), (2.0 ** (sh - 7) if 1 <= sh <= 7 else 0.0), st["sup_lo_g"] / 8.0
+    lo_s = st["sup_lo_g"] / 8.0 if SHADOW_COLOUR_CUTOFF else 0.0
+    return float(hi), float(lo), (2.0 ** (sh - 7) if 1 <= sh <= 7 else 0.0), lo_s
 
 
 def render_sony_dsp(raw12, cam, wb_post, mode="real", detail=None, kill=None, exposure=0.0):
@@ -960,7 +975,14 @@ def render_sony_dsp(raw12, cam, wb_post, mode="real", detail=None, kill=None, ex
         y += _dsp_curve(ylow + detail.reshape(-1), dtable) - _dsp_curve(ylow, dtable)
         np.clip(y, -2048.0, 2047.0, out=y)
         del flat, ylow
-    y10 = np.clip(y * np.float32(cam["contrast"]), 0.0, 1020.0)
+    st = cam.get("stage")
+    ytab = idc_luma_table(cam.get("lut_y", st["lut_y"] if st else IDC_LUT_Y_IDENTITY))
+    if ytab is not None:                          # the luma table (IDC's contrast), before the contrast register
+        y10 = np.interp(y, IDC_LUT_Y_X, ytab).astype(np.float32)
+        y10 *= np.float32(cam["contrast"])
+        np.clip(y10, 0.0, 1020.0, out=y10)
+    else:
+        y10 = np.clip(y * np.float32(cam["contrast"]), 0.0, 1020.0)
     hi_k, lo_k, hi_s, lo_s = dsp_suppression(cam, mode, exposure)
     y4 = 4.0 * y                                  # chroma suppression in deep shadows and highlights
     sup = np.minimum(np.clip(255.0 - np.maximum(y4 - hi_k, 0.0) * hi_s, 0.0, 255.0),
@@ -980,12 +1002,19 @@ def render_sony_dsp(raw12, cam, wb_post, mode="real", detail=None, kill=None, ex
     yy = y10 * np.float32(0.25)
     cb *= np.float32(0.25)
     cr *= np.float32(0.25)
+    luts = cam.get("tone_luts")
+    if luts is not None:                          # IDC's tone curve: the Y table on the 16-bit luma
+        s16 = np.float32(255.5 * 511.0 / 512.0)   # (IDC's Y16 = 255.5 Y8, less 1 / 512)
+        yy = _lut_lerp(luts[3], yy * s16) / s16
     k = np.float32(DSP_OUTPUT_SCALE)
     out = np.empty((yy.size, 3), dtype=np.float32)
     out[:, 0] = (yy + np.float32(1436 / 1024) * cr) * k
     out[:, 1] = (yy - np.float32(352 / 1024) * cb - np.float32(731 / 1024) * cr) * k
     out[:, 2] = (yy + np.float32(1815 / 1024) * cb) * k
     np.clip(out, 0.0, 1.0, out=out)
+    if luts is not None:                          # ... and the R, G and B tables after YCbCr -> RGB
+        for c in range(3):
+            out[:, c] = _lut_lerp(luts[c], out[:, c] * np.float32(65535.0)) / np.float32(65535.0)
     return srgb_decode(out).reshape(*shp, 3)
 
 
@@ -1122,6 +1151,8 @@ def _idc_stage_params(cam, wb_post, mode, exposure=0.0):
     if mode != cam["mode"] and mode in _SONY_CURVE_Y:
         p["curve"] = p["curve_d"] = [int(v) for v in _SONY_CURVE_Y[mode]]
     p["sup_hi"], p["sup_lo"], p["det_thr"], p["clip_thr"] = idc_thresholds(cam, mode, exposure)
+    if not SHADOW_COLOUR_CUTOFF:                   # no shadow colour fade (see dsp_suppression)
+        p["sup_lo_g"] = 0
     return p
 
 
@@ -1376,10 +1407,12 @@ def _shift_cols(a, k):
     return a[:, np.clip(np.arange(a.shape[1]) + k, 0, a.shape[1] - 1)]
 
 
-def idc_output16(y8, cb8, cr8, p, first):
+def idc_output16(y8, cb8, cr8, p, first, luts=None):
     """IDC's 16-bit RGB from the per-pixel stage bytes (whole rows; the frame's edge rows
     and columns repeat): the chroma's 8 -> 16 bits and colour-region levels, the 3x3
-    sigma filter on the luma as IDC's exports show it, then YCbCr -> RGB. p: idc_output_registers(); first: pair parity."""
+    sigma filter on the luma as IDC's exports show it, then YCbCr -> RGB. p: idc_output_registers(); first: pair parity.
+    luts: IDC's tone curve tables (idc_tone_luts: R, G, B, Y) or None: the Y table on the
+    16-bit luma before YCbCr -> RGB, the others on R, G and B after it, as IDC renders."""
     i4 = np.int32
     cb = cb8.astype(i4)
     cr = cr8.astype(i4)
@@ -1454,6 +1487,8 @@ def idc_output16(y8, cb8, cr8, p, first):
     del tot, n
     np.clip(y16, 0, 0xffff, out=y16)
     y16 -= y16 >> 9
+    if luts is not None:                         # IDC's tone curve: Y on the 16-bit luma
+        y16 = luts[3][y16].astype(i4)
     # YCbCr -> RGB16: ((C - 0x8000) k + 1024 Y) >> 10, < 1 -> 0, > 0xfffe -> 0xffff
     y16 <<= 10
     cb16 -= 0x8000
@@ -1461,7 +1496,8 @@ def idc_output16(y8, cb8, cr8, p, first):
     out = np.empty(y8.shape + (3,), np.uint16)
     for k, v in enumerate(((cr16 * 0x59c + y16) >> 10, (cb16 * -0x160 + cr16 * -0x2db + y16) >> 10,
                            (cb16 * 0x717 + y16) >> 10)):
-        out[..., k] = np.where(v < 1, 0, np.minimum(v, 0xffff))
+        v = np.where(v < 1, 0, np.minimum(v, 0xffff))
+        out[..., k] = v if luts is None else luts[k][v]       # ... then R, G and B
     return out
 
 
@@ -1838,8 +1874,9 @@ def _nb_abs1(t):
 
 
 @_kernel
-def _nb_output16(y8, cb8, cr8, pv, first, recip, out):
-    """idc_output16 -> out (rows, W, 3) uint16."""
+def _nb_output16(y8, cb8, cr8, pv, first, recip, tc, use_tc, out):
+    """idc_output16 -> out (rows, W, 3) uint16; tc: the (4, 65536) tone curve tables, used
+    when use_tc."""
     c_neg, c_fix, c_fix_cb, c_fix_cr, c_thr_cb, c_thr_cr = pv[0], pv[1], pv[2], pv[3], pv[4], pv[5]
     c_qmask, y_post, y_neg = pv[7], pv[8], pv[9]
     s_en, s_pair_off, s_alt, s_w0, s_w, s_fixed, s_adapt, s_adapt_sh, s_pattern = (
@@ -1935,6 +1972,8 @@ def _nb_output16(y8, cb8, cr8, pv, first, recip, out):
             y16 = (tot * recip[min(n, 63)]) >> 5
             y16 = min(max(y16, 0), 0xffff)
             y16 -= y16 >> 9
+            if use_tc:
+                y16 = np.int64(tc[3, y16])
             y16 <<= 10
             cb = c_fix_cb if c_fix == 1 else np.int64(cb8[i, x])
             cr = c_fix_cr if c_fix == 1 else np.int64(cr8[i, x])
@@ -1949,7 +1988,8 @@ def _nb_output16(y8, cb8, cr8, pv, first, recip, out):
                     v = (cb16 * -0x160 + cr16 * -0x2db + y16) >> 10
                 else:
                     v = (cb16 * 0x717 + y16) >> 10
-                out[i, x, k] = 0 if v < 1 else min(v, 0xffff)
+                v = 0 if v < 1 else min(v, 0xffff)
+                out[i, x, k] = tc[k, v] if use_tc else v
 
 
 @_kernel
@@ -1986,6 +2026,7 @@ def _nb_exact_input(src, scale, gain, use_gain, det, has_det, kill, has_kill, xi
 
 
 _SRGB16_LINEAR = None
+_NO_TONE_LUTS = np.zeros((4, 1), np.uint16)      # the kernel's tables argument when there is no tone curve
 
 
 def srgb16_linear():
@@ -2017,7 +2058,9 @@ def _idc_render16_fast(src, scale, gain, detail, kill, cam, p):
                              IDC_PREROLL, IDC_LUMA_DELAY, y8, cb8, cr8)
     del xi, H, K
     out = np.empty((rows, W, 3), np.uint16)
-    _nb_output16(y8, cb8, cr8, _idc_post_vector(cam["post"]), first, _IDC_RECIP.astype(np.int64), out)
+    luts = cam.get("tone_luts")
+    _nb_output16(y8, cb8, cr8, _idc_post_vector(cam["post"]), first, _IDC_RECIP.astype(np.int64),
+                 _NO_TONE_LUTS if luts is None else luts, luts is not None, out)
     return out
 
 
@@ -2063,7 +2106,7 @@ def render_sony_exact(raw12, cam, wb_post, mode="real", detail=None, kill=None, 
     del xi, H, K
     y8, cb8, cr8, first = _idc_pixels(Y8, C8, P, raw12.shape[1])
     del Y8, C8
-    rgb16 = idc_output16(y8, cb8, cr8, cam["post"], first)
+    rgb16 = idc_output16(y8, cb8, cr8, cam["post"], first, cam.get("tone_luts"))
     t, b = context
     if t or b:
         rgb16 = rgb16[t:rgb16.shape[0] - b]
@@ -2332,10 +2375,14 @@ def demosaic_bilinear(cfa, cmap):
 # luminance.
 
 LUMA_TAPS = np.array([-1.0, 2.0, 6.0, 2.0, -1.0], dtype=np.float32) / 8.0   # zero response at the mosaic frequency
-DEMOSAIC_MODES = [("IDC  (Sony's own)", "idc"), ("Edge-aware", "guided"), ("Bilinear  (v15)", "bilinear")]
+DEMOSAIC_MODES = [("IDC  (Sony's own)", "idc"), ("Gradient  (sharpest)", "gradient"), ("Edge-aware", "guided"),
+                  ("Bilinear  (v15)", "bilinear")]
 DEMOSAIC_NOTES = {
     "idc": "Image Data Converter's own method: clean colour, low noise and no colour fringes on fine "
            "lines. With Sony colour, exports match IDC's own files.",
+    "gradient": "Fills each colour along edges, judged from the green and emerald pixels together: the most "
+                "fine detail of the four. Slower (several seconds at 100 %), and Sony colour no longer "
+                "matches IDC's files exactly.",
     "guided": "Follows edges in every colour: a little more fine detail than IDC, but more colour noise "
               "and some fringing on fine lines.",
     "bilinear": "v15's method: the softest, strictly linear.",
@@ -2402,6 +2449,189 @@ def demosaic_guided(cfa, cmap, black, white, passes=3):
         lum = out.mean(axis=2)
     out *= np.float32(scale)
     out += np.float32(black)
+    return np.ascontiguousarray(out[:h0, :w0]) if (h, w) != (h0, w0) else out
+
+
+# ---- gradient demosaic ---------------------------------------------------------
+# Gradient-directed residual interpolation for the 2x2 RGBE mosaic (new in v21.0.7).
+#  1. The mosaic is balanced so the four colours are alike on grey (gains from the
+#     picture's own medians; they only steer the interpolation and are taken out again).
+#  2. A first estimate: every colour fitted to a luminance (colour = a * lum + b over
+#     small neighbourhoods, as the edge-aware demosaic does), but whatever the fit
+#     misses is filled in along the flatter direction (diagonal first, then horizontal
+#     or vertical), with weights 1 / gradient^2 from the luminance.
+#  3. G and E sit diagonally in every 2x2 cell, so together they cover a checkerboard
+#     like green on a Bayer sensor. With the (smooth) difference G - E from step 2 taken
+#     out (median-filtered, so the first estimate's spikes along hard edges stay out),
+#     that checkerboard is one sharp luminance; it is filled in at the R and B pixels
+#     along the flatter of horizontal and vertical (Hamilton-Adams with gradient weights),
+#     kept within the range of the four neighbours.
+#  4. Step 2 again, guided by that luminance and with larger neighbourhoods.
+# On nine F828 scenes with known true colour (real raws averaged down 4x and mosaicked
+# again) it is about 1.9 dB closer than the edge-aware demosaic and 6.9 dB closer than
+# bilinear, and better on every scene. Measured pixels are kept exactly.
+
+GRAD_EPS = np.float32(1e-3)             # gradient floor for the residual fill (balanced, 1 = white)
+GRAD_EPS_GUIDE = np.float32(1e-4)       # ... and for the G / E luminance
+GRAD_PASSES = (2, 2)                    # passes of step 2 and step 4
+GRAD_RADIUS = (1, 3)                    # neighbourhood radius (on one colour's half-size lattice) in 2 and 4
+GRAD_GE_MEDIAN = 5                      # G - E before it is taken out of the checkerboard: median over
+GRAD_GE_SIGMA = 1.0                     # 5 x 5 cells, then a blur (sigma in cells)
+
+
+def _gd_shifter(a, p):
+    P = np.pad(a, p, mode="reflect")
+    h, w = a.shape
+    return lambda dy, dx: P[p + dy:p + dy + h, p + dx:p + dx + w]
+
+
+def _gd_share(ga, gb, eps):
+    """Weight of direction a against direction b: 1 / (gradient + eps)^2, normalised."""
+    wa = np.float32(1.0) / (ga + eps) ** 2
+    wb = np.float32(1.0) / (gb + eps) ** 2
+    return (wa / (wa + wb)).astype(np.float32)
+
+
+def _gd_weights(lum, eps):
+    """Share of the NW-SE diagonal against NE-SW, and of horizontal against vertical,
+    from the guide's gradients summed over 3 x 3 pixels."""
+    S = _gd_shifter(lum, 1)
+    g = [np.abs(S(-1, -1) - S(1, 1)), np.abs(S(-1, 1) - S(1, -1)),
+         np.abs(S(0, -1) - S(0, 1)), np.abs(S(-1, 0) - S(1, 0))]
+    g = list(_develop_pool().map(lambda a: uniform_filter(a, 3, mode="mirror"), g))
+    return _gd_share(g[0], g[1], eps), _gd_share(g[2], g[3], eps)
+
+
+def _gd_fill(sub, oy, ox, wdiag, waxis):
+    """A plane known on the pixels (oy::2, ox::2) -> the full (even-sized) grid: the
+    diagonal sites from their four diagonal neighbours, then the rest from the
+    horizontal and vertical ones, each weighted towards the flatter direction.
+    Worked on the half-size lattices (edges repeated at the border)."""
+    hh, ww = sub.shape
+    F = np.empty((2 * hh, 2 * ww), dtype=np.float32)
+    K = np.pad(sub, 1, mode="edge")
+
+    def k(P, dr, dc):                       # lattice shifted by (dr, dc) of its own rows / columns
+        return P[1 + dr:1 + dr + hh, 1 + dc:1 + dc + ww]
+
+    py, px = 1 - oy, 1 - ox                 # diagonal sites
+    W = wdiag[py::2, px::2]
+    half = np.float32(0.5)
+    dg = half * (W * (k(K, -oy, -ox) + k(K, 1 - oy, 1 - ox)) + (1 - W) * (k(K, -oy, 1 - ox) + k(K, 1 - oy, -ox)))
+    D = np.pad(dg, 1, mode="edge")
+    F[oy::2, ox::2] = sub
+    F[py::2, px::2] = dg
+    W = waxis[oy::2, 1 - ox::2]             # same rows as the known lattice: known left / right
+    F[oy::2, 1 - ox::2] = half * (W * (k(K, 0, -ox) + k(K, 0, 1 - ox)) + (1 - W) * (k(D, oy - 1, 0) + k(D, oy, 0)))
+    W = waxis[1 - oy::2, ox::2]             # same columns: known above / below
+    F[1 - oy::2, ox::2] = half * (W * (k(D, 0, ox - 1) + k(D, 0, ox)) + (1 - W) * (k(K, -oy, 0) + k(K, 1 - oy, 0)))
+    return F
+
+
+def _gd_passes(xb, where, lum, passes, r, eps):
+    """Residual interpolation of the four colours, guided by `lum`, `passes` times
+    (each pass guided by the mean of the last one's colours)."""
+    h, w = xb.shape
+    out = np.empty((h, w, 4), dtype=np.float32)
+    e = np.float32(1e-5)
+    for _ in range(passes):
+        wdiag, waxis = _gd_weights(lum, eps)
+
+        def one(c):
+            oy, ox = where[c]
+            ls, cs = lum[oy::2, ox::2], xb[oy::2, ox::2]
+            ml, mc = _box(ls, r), _box(cs, r)
+            cov = _box(ls * cs, r) - ml * mc
+            a = cov / (_box(ls * ls, r) - ml * ml + e)
+            misfit = np.maximum(_box(cs * cs, r) - mc * mc - a * cov, 0.0)
+            trust = np.float32(1.0) / (misfit + e)
+            a = _box(a * trust, r) / _box(trust, r)
+            out[..., c] = _gd_fill(a, oy, ox, wdiag, waxis) * lum + _gd_fill(cs - a * ls, oy, ox, wdiag, waxis)
+
+        list(_develop_pool().map(one, range(4)))
+        lum = out.mean(axis=2)
+    return out
+
+
+def _gd_ge_luminance(xb, tile, ge, eps):
+    """The G / E checkerboard as one luminance, with G - E (`ge`) taken out, filled in
+    at the R and B pixels from horizontal and vertical estimates (Hamilton-Adams:
+    neighbours' mean plus the own colour's curvature), weighted by their gradients.
+    The result stays within the four neighbours' range: where R or B has fine texture
+    of its own (red brick), the curvature would otherwise print dark dots."""
+    h, w = xb.shape
+    sign = np.zeros((2, 2), dtype=np.float32)
+    for dy in (0, 1):
+        for dx in (0, 1):
+            sign[dy, dx] = {1: 1.0, 3: -1.0}.get(int(tile[dy, dx]), 0.0)
+    sign = np.tile(sign, (h // 2, w // 2))
+    y = xb - np.float32(0.5) * sign * ge
+    S = _gd_shifter(y, 2)
+    lt, rt, up, dn = S(0, -1), S(0, 1), S(-1, 0), S(1, 0)
+    lap_h, lap_v = 2 * y - S(0, -2) - S(0, 2), 2 * y - S(-2, 0) - S(2, 0)
+    est_h = np.float32(0.5) * (lt + rt) + np.float32(0.25) * lap_h
+    est_v = np.float32(0.5) * (up + dn) + np.float32(0.25) * lap_v
+    gh = uniform_filter(np.abs(lt - rt) + np.abs(lap_h), 3, mode="mirror")
+    gv = uniform_filter(np.abs(up - dn) + np.abs(lap_v), 3, mode="mirror")
+    wh = _gd_share(gh, gv, eps)
+    lo = np.minimum(np.minimum(lt, rt), np.minimum(up, dn))
+    hi = np.maximum(np.maximum(lt, rt), np.maximum(up, dn))
+    fill = np.clip(wh * est_h + (1 - wh) * est_v, lo, hi)
+    return np.where(sign != 0, y, fill).astype(np.float32)
+
+
+def _gd_ge_estimate(ge):
+    """G - E from the first estimate, cleaned: per 2x2 cell, a median takes out the spikes the
+    first estimate leaves along hard edges (on grey they would print the G / E checkerboard
+    into the luminance), then a light blur, back at full size."""
+    h, w = ge.shape
+    cells = ge.reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3))
+    med = _strip_map(lambda part: median_filter(part, GRAD_GE_MEDIAN, mode="mirror"), cells, GRAD_GE_MEDIAN // 2 + 1)
+    return _enlarge(gaussian_filter(med, GRAD_GE_SIGMA, mode="mirror"), w, h)
+
+
+def gradient_layout_ok(cmap):
+    """The gradient demosaic needs G and E on one diagonal of each 2x2 cell (the F828's E R / B G)."""
+    t = cmap[:2, :2]
+    return {int(t[0, 0]), int(t[1, 1])} == {1, 3} or {int(t[0, 1]), int(t[1, 0])} == {1, 3}
+
+
+def demosaic_gradient(cfa, cmap, black, white):
+    """Gradient demosaic of the 2x2 RGBE mosaic (see above). Input and output in DN;
+    `black` per channel (R G B E) or one number. Nothing is clipped. An odd side is
+    mirrored out by one row or column, which keeps the colour pattern, and cut back."""
+    if not gradient_layout_ok(cmap):
+        return demosaic_guided(cfa, cmap, float(np.mean(black)), white)
+    h0, w0 = cfa.shape
+    if h0 % 2 or w0 % 2:
+        pad = ((0, h0 % 2), (0, w0 % 2))
+        cfa, cmap = np.pad(cfa, pad, mode="reflect"), np.pad(cmap, pad, mode="reflect")
+    h, w = cfa.shape
+    black = np.broadcast_to(np.asarray(black, dtype=np.float32), (4,)).astype(np.float32)
+    scale = np.maximum(np.float32(white) - black, np.float32(1.0))
+    tile = cmap[:2, :2]
+    where = {int(tile[dy, dx]): (dy, dx) for dy in (0, 1) for dx in (0, 1)}
+    # balance (grey world on the brighter half): over the 2x2 cells with nothing clipped and
+    # green above its median, each colour's sum made equal to green's
+    cells = np.stack([(cfa[oy::2, ox::2][::2, ::2] - black[c]) / scale[c]
+                      for c, (oy, ox) in sorted(where.items())], axis=-1).reshape(-1, 4)
+    sel = cells[(cells.max(axis=1) < 0.9) & (cells[:, 1] > np.median(cells[:, 1]))]
+    sums = sel.sum(axis=0, dtype=np.float64) if len(sel) > 100 else np.ones(4)
+    gains = np.clip(sums[1] / np.maximum(sums, 1e-9), 0.25, 4.0).astype(np.float32)
+    k = gains / scale                                      # DN above black -> balanced, 1 = white
+    xb = np.empty((h, w), dtype=np.float32)
+    for c, (oy, ox) in where.items():
+        xb[oy::2, ox::2] = (cfa[oy::2, ox::2] - black[c]) * k[c]
+    lum = convolve1d(convolve1d(xb, LUMA_TAPS, axis=0, mode="mirror"), LUMA_TAPS, axis=1, mode="mirror")
+    first = _gd_passes(xb, where, lum, GRAD_PASSES[0], GRAD_RADIUS[0], GRAD_EPS)
+    ge = _gd_ge_estimate(first[..., 1] - first[..., 3])
+    del first
+    lum = _gd_ge_luminance(xb, tile, ge, GRAD_EPS_GUIDE)
+    del ge
+    out = _gd_passes(xb, where, lum, GRAD_PASSES[1], GRAD_RADIUS[1], GRAD_EPS)
+    del xb, lum
+    for c in range(4):
+        out[..., c] = out[..., c] / k[c] + black[c]
     return np.ascontiguousarray(out[:h0, :w0]) if (h, w) != (h0, w0) else out
 
 
@@ -2714,6 +2944,7 @@ def warm_up_kernels():
     on a background thread at start-up; harmless to call again."""
     if not HAVE_NUMBA:
         return
+    _warm_up_glass()                     # first: the interface uses these as soon as they are ready
     h, w = 12, 16
     cmap = np.zeros((h, w), np.uint8)
     cmap[0::2, 1::2], cmap[1::2, 0::2], cmap[1::2, 1::2] = 1, 3, 2
@@ -2980,6 +3211,8 @@ def demosaic_full(cfa, sensor, mode):
     A file without camera registers gets the edge-aware demosaic for "idc"."""
     if mode == "idc" and sensor.get("camera") is not None:
         return demosaic_idc_frame(cfa, sensor)
+    if mode == "gradient":
+        return demosaic_gradient(cfa, sensor["cmap"], black_for(sensor, "camera"), sensor["white"])
     if mode in ("guided", "idc"):
         return demosaic_guided(cfa, sensor["cmap"], float(np.mean(sensor["black"]["fixed"])),
                                sensor["white"])
@@ -3038,7 +3271,7 @@ def _in_strips(fn, shape, dtype, strip=256):
     calling thread when that is already one of them, which must not wait for the others)."""
     out = np.empty(shape, dtype=dtype)
     h = shape[0]
-    if threading.current_thread().name.startswith("develop"):
+    if threading.current_thread().name.startswith("develop") or getattr(_ON_ONE_THREAD, "on", False):
         for y in range(0, h, strip):
             fn(y, min(h, y + strip), out)
     else:
@@ -3063,44 +3296,120 @@ class Edit:
     ir: bool = False
     render: str = "default"             # "default" (v17 rendering) | "sony" (Image Data Converter colour)
     sony_curve: str = "real"            # "real" | "standard": which of the camera's tone curves
-    demosaic: str = "idc"               # "idc" | "guided" | "bilinear"  (preview and full-size export)
+    demosaic: str = "idc"               # "idc" | "gradient" | "guided" | "bilinear"  (preview and full-size export)
     hot_pixels: bool = False            # replace hot / dead photosites before the demosaic
     ca_red: float = 0.0                 # lateral chromatic aberration: red plane scale, 1/10000
     ca_blue: float = 0.0                # ... blue plane scale (emerald follows by a share)
     chroma_nr: int = 0                  # colour noise reduction, 0..100
+    # Lightroom-style basic sliders, -100..100 (v21.0.7): tone ...
+    contrast: int = 0                   # Image Data Converter's contrast: luma pulled towards its S / flat curve
+    tone_highlights: int = 0            # brightness of the bright areas (local)
+    tone_shadows: int = 0               # brightness of the dark areas (local)
+    whites: int = 0                     # the white end of the tone range
+    blacks: int = 0                     # the black end of the tone range
+    # ... and presence
+    texture: int = 0                    # fine detail (not edges)
+    clarity: int = 0                    # local contrast of the mid-tones
+    dehaze: int = 0                     # haze removed (+) or added (-)
+    saturation: int = 0                 # Image Data Converter's saturation: the colour-difference gains
+    tone_curve: tuple = ()              # IDC's tone curve (v21.0.13): () or four point tuples, Y R G B (clean_tone_curve)
     defringe: int = 0                   # purple / green fringe removal, 0..100
     rot_k: Optional[int] = None         # clockwise quarter turns; None = use camera orientation
     flip: bool = False                  # mirror left-right (applied before the turns)
     straighten: float = 0.0             # degrees, positive = clockwise
     crop: tuple = (0.0, 0.0, 1.0, 1.0)  # x0, y0, x1, y1 as fractions of the oriented frame
+    masks: tuple = ()                   # local adjustments (v21.0.11): dicts, see new_mask(); never changed in place
 
     def copy(self):
         return replace(self)
 
 
 SYNC_GROUPS = [
-    ("Colour rendering (default / Sony)", ("render", "sony_curve")),
+    ("Colour: rendering, contrast, saturation", ("render", "sony_curve", "contrast", "saturation")),
+    ("Tone curve", ("tone_curve",)),
     ("White balance", ("wb_preset", "temp", "tint")),
-    ("Exposure, black point, highlights", ("exposure", "black_point", "rolloff", "highlights")),
+    ("Exposure, tone, black point, highlights", ("exposure", "tone_highlights", "tone_shadows",
+                                                  "whites", "blacks", "black_point", "rolloff", "highlights")),
+    ("Presence: texture, clarity, dehaze", ("texture", "clarity", "dehaze")),
     ("IR false colour", ("ir",)),
     ("Black level source, demosaic, hot pixels", ("black_mode", "demosaic", "hot_pixels")),
     ("Lens: chromatic aberration, fringes", ("ca_red", "ca_blue", "defringe")),
     ("Colour noise reduction", ("chroma_nr",)),
     ("Crop, rotation, straighten", ("rot_k", "flip", "straighten", "crop")),
+    ("Masks (local adjustments)", ("masks",)),
 ]
 
 
-def sync_edit(source, target, groups):
-    """Copy the named groups from source into a copy of target. Per-file white
-    balance modes (as shot / auto) are left unresolved so each file gets its own."""
+# v21.0.13 moved contrast and saturation into the colour group: older presets and the remembered
+# Copy settings choice name the groups as they were.
+SYNC_GROUPS_RENAMED = {"Colour rendering (default / Sony)": "Colour: rendering, contrast, saturation",
+                       "Presence: texture, clarity, dehaze, saturation": "Presence: texture, clarity, dehaze"}
+
+
+def sync_group_labels(groups):
+    """Stored group names -> today's SYNC_GROUPS labels (renamed ones mapped, unknown ones left out)."""
+    labels = {label for label, _f in SYNC_GROUPS}
+    out = []
+    for g in groups if isinstance(groups, (list, tuple, set)) else []:
+        g = SYNC_GROUPS_RENAMED.get(g, g) if isinstance(g, str) else None
+        if g in labels and g not in out:
+            out.append(g)
+    return out
+
+
+def sync_edit(source, target, groups, only=None):
+    """Copy the named groups from source into a copy of target (with `only`, just those
+    fields of them). Per-file white balance modes (as shot / auto) are left unresolved
+    so each file gets its own."""
     out = target.copy()
     for label, fields in SYNC_GROUPS:
         if label in groups:
             for f in fields:
-                setattr(out, f, getattr(source, f))
+                if only is None or f in only:
+                    setattr(out, f, getattr(source, f))
     if "White balance" in groups and source.wb_preset != "custom":
         out.temp = out.tint = None
     return out
+
+
+def edit_groups_values(edit, groups):
+    """The fields of these SYNC_GROUPS as plain JSON values (a preset's contents)."""
+    out = {}
+    for label, fields in SYNC_GROUPS:
+        if label in groups:
+            for f in fields:
+                v = getattr(edit, f)
+                out[f] = ([float(x) for x in v] if f == "crop" else list(v) if f == "masks"
+                          else [[list(pt) for pt in c] for c in v] if f == "tone_curve" else v)
+    if out.get("wb_preset", "custom") != "custom":     # as shot / auto / presets: measured per image
+        out["temp"] = out["tint"] = None
+    return out
+
+
+def clean_presets(data):
+    """Develop presets as stored: [{"name", "groups", "edit"}], anything broken left out."""
+    labels = {label for label, _f in SYNC_GROUPS}
+    out, seen = [], set()
+    for p in data if isinstance(data, list) else []:
+        if not isinstance(p, dict) or not isinstance(p.get("name"), str) or not p["name"].strip():
+            continue
+        groups = sync_group_labels(p.get("groups"))
+        values = p.get("edit") if isinstance(p.get("edit"), dict) else None
+        if groups and values is not None:        # a preset from before v21.0.13 may hold contrast or saturation
+            groups += [label for label, fields in SYNC_GROUPS            # under a group that no longer has them
+                       if label not in groups and any(f in values for f in fields)]
+        name = p["name"].strip()[:60]
+        if groups and values is not None and name.casefold() not in seen:
+            seen.add(name.casefold())
+            out.append({"name": name, "groups": groups, "edit": values})
+    return out
+
+
+def section_of_field(field):
+    for key, fields in SECTION_FIELDS.items():
+        if field in fields:
+            return key
+    return None
 
 
 def resolve_edit(edit, sensor, proxy_dn=None):
@@ -3212,7 +3521,9 @@ def sony_dsp_setup(sensor, edit):
     """What develop() needs for the exact Sony rendering of this image, or None
     when the image is not rendered that way (or the file has no camera registers):
     (camera registers, white balance after the matrix, scale from normalised
-    RGBE to the processor's 12-bit units)."""
+    RGBE to the processor's 12-bit units). The registers carry this edit's
+    contrast and saturation (idc_adjusted_camera) and the camera its tone curve tables
+    ("tone_luts"), so apply_basic leaves those out."""
     cam = sensor.get("camera")
     if cam is None or getattr(edit, "render", "default") != "sony" or edit.ir:
         return None
@@ -3222,10 +3533,18 @@ def sony_dsp_setup(sensor, edit):
         wb_post = idc_preset_wb(edit.wb_preset)
     else:
         wb_post = dsp_white_balance(wb_from_temp_tint(edit.temp, edit.tint), cam)
-    return cam, wb_post, dsp_input_scale(sensor, edit)
+    scale = dsp_input_scale(sensor, edit)
+    # IDC's contrast and saturation are register changes, and its tone curve is part of its
+    # renderer: the processor does all three itself
+    cam = idc_adjusted_camera(cam, edit.contrast, edit.saturation)
+    luts = idc_tone_luts(getattr(edit, "tone_curve", ()))
+    if luts is not None:
+        cam = dict(cam, tone_luts=luts)
+    return cam, wb_post, scale
 
 
 _DEVELOP_POOL = None
+_ON_ONE_THREAD = threading.local()      # .on set: this thread does all its strips itself
 
 
 def _develop_pool():
@@ -3460,12 +3779,761 @@ def remove_fringes(lin, amount, scale=1.0, parallel=True):
     return _strip_map(run, lin, half, parallel=parallel)
 
 
+# ---- tone and presence: the Lightroom-style basic sliders (v21.0.7) -----------------
+# They work on the finished picture (after noise reduction), in this order: dehaze
+# (on linear light), contrast, highlights / shadows, whites / blacks, clarity,
+# texture, saturation. Contrast and saturation are Image Data Converter's own, with
+# IDC's own arithmetic (v21.0.12): IDC pulls the colour stage's luma table towards a
+# built-in S curve (+100) or flat curve (-100) and leaves the colour differences
+# alone, and it moves the four colour-difference gains towards 255 (+) or towards 0
+# (-). With the Sony rendering of a file that has the camera's registers, the
+# processor itself runs with IDC's changed registers (idc_adjusted_camera), so the
+# full-size export is IDC's, bit for bit; everywhere else (the Adobe-style
+# rendering, masks) the same tables and gains act on the finished picture as IDC's
+# processor would on its own output (sRGB-encoded YCbCr). The others are local: they
+# follow an edge-preserving (guided-filter) blur of the brightness, so they change
+# areas rather than single pixels and leave no halos along strong edges. Radii are
+# full-resolution pixels times `scale`, so every preview size looks like the export.
+
+BASIC_FIELDS = ("contrast", "tone_highlights", "tone_shadows", "whites", "blacks", "texture", "clarity",
+                "dehaze", "saturation")
+# IDC SR's contrast targets for the 80-entry luma table, at luma 16 (i + 1) (exe 0x549dc0 / 0x549e60).
+IDC_CONTRAST_T_PLUS = (
+    0, 1, 3, 7, 11, 15, 21, 28, 35, 45, 54, 64, 75, 87, 100, 113, 128, 143, 160, 177, 195, 214, 234, 255,
+    276, 299, 322, 346, 372, 398, 425, 452, 480, 511, 551, 593, 635, 675, 713, 736, 760, 779, 796, 812, 827,
+    841, 854, 867, 879, 890, 901, 912, 923, 933, 943, 952, 961, 971, 980, 988, 998, 1006, 1016, 1027, 1041,
+    1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280)
+IDC_CONTRAST_T_MINUS = (
+    96, 135, 166, 192, 214, 235, 253, 271, 288, 303, 317, 331, 345, 358, 371, 383, 395, 406, 418, 429, 439,
+    450, 460, 470, 479, 489, 498, 507, 516, 525, 534, 542, 551, 559, 566, 571, 576, 579, 582, 586, 591, 597,
+    605, 614, 623, 634, 646, 660, 674, 690, 706, 724, 743, 763, 785, 807, 831, 856, 882, 909, 937, 966, 993,
+    1017, 1038, 1056, 1072, 1088, 1104, 1120, 1136, 1152, 1168, 1184, 1200, 1216, 1232, 1248, 1264, 1280)
+# The luma table's inputs as the colour stage reads it: entry k at 16 k (entry 0 = 0), inputs above
+# 0x4f0 held there.
+IDC_LUT_Y_X = np.arange(80, dtype=np.float32) * np.float32(16.0)
+# The colour-difference gains of the 'Real' mode (registers 0x68c..0x68f: Cb+, Cr+, Cb-, Cr-), used when a
+# file has no camera registers.
+IDC_CHROMA_GAINS_REAL = {"cb_gain": (72, 77), "cr_gain": (57, 65)}
+# Finished sRGB-encoded luma (0..1) -> the luma the colour stage's table reads: Y8 = y * 131 / 128 / 4,
+# encoded = Y8 * DSP_OUTPUT_SCALE.
+IDC_LUMA_IN = 4.0 / DSP_OUTPUT_SCALE * 128.0 / 131.0
+LUMA_601 = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+
+
+def basic_active(edit):
+    return any(getattr(edit, f, 0) for f in BASIC_FIELDS) or bool(getattr(edit, "tone_curve", ()))
+
+
+def _smoothstep(lo, hi, x):
+    t = np.clip((x - np.float32(lo)) / np.float32(hi - lo), 0.0, 1.0)
+    return t * t * (np.float32(3.0) - np.float32(2.0) * t)
+
+
+def _f32(x):
+    """A value IDC stores as a single-precision float."""
+    return float(np.float32(x))
+
+
+def idc_slider(v):
+    """A -100..100 slider value -> IDC's slider unit: its 0..200 position, (pos - 100) * 0.01 as a float."""
+    return _f32(int(round(float(np.clip(v, -100, 100)))) * 0.01)
+
+
+def idc_toward_limit(g, f, bits):
+    """IDC's register move (exe 0x401f40): an unsigned `bits`-wide value g towards its maximum
+    (f > 0) or towards 0 (f <= 0) by the fraction |f|, in single precision, truncated."""
+    mx, g32, f = _f32((1 << bits) - 1), _f32(g), _f32(f)
+    r = _f32((mx - g32) * f + g32) if f > 0.0 else _f32(g32 - (0.0 - g32) * f)
+    return int(r)
+
+
+def idc_contrast_lut(f, lut=None):
+    """IDC's contrast (exe 0x4045b0): the colour stage's 80-entry luma table pulled towards
+    the S curve (f > 0) or the flat curve (f < 0): new = (x + (T - x) |f|) * old / x at
+    x = 16 (i + 1), each step in single precision, truncated."""
+    lut = IDC_LUT_Y_IDENTITY if lut is None else lut
+    f = _f32(f)
+    out = []
+    for i in range(80):
+        x = _f32(_f32(i + 1) * 16.0)
+        if f > 0.0:
+            d = _f32((_f32(IDC_CONTRAST_T_PLUS[i]) - x) * f)
+        else:
+            d = _f32(-((_f32(IDC_CONTRAST_T_MINUS[i]) - x) * f))
+        out.append(int(_f32((d + x) * _f32(lut[i]) / x)))
+    return out
+
+
+def idc_luma_table(lut):
+    """An 80-entry luma table as the colour stage reads it, for np.interp on IDC_LUT_Y_X;
+    None for the identity table (nothing to do)."""
+    lut = [int(v) for v in list(lut)[:79]]
+    if lut == IDC_LUT_Y_IDENTITY[:79]:
+        return None
+    return np.asarray([0] + lut, dtype=np.float32)
+
+
+def _cam_gains(cam):
+    """(Cb+, Cr+, Cb-, Cr-) chroma gains of a camera dict (the Real defaults without one)."""
+    g = cam if cam is not None and "cb_gain" in cam else IDC_CHROMA_GAINS_REAL
+    return (int(g["cb_gain"][0]), int(g["cr_gain"][0]), int(g["cb_gain"][1]), int(g["cr_gain"][1]))
+
+
+def idc_adjusted_camera(cam, contrast=0, saturation=0):
+    """The camera registers IDC's colour stage renders with for these contrast and
+    saturation values (-100..100): the luma table through idc_contrast_lut and the four
+    chroma gains through idc_toward_limit (8 bits), as IDC's develop object sets them
+    (exe 0x404560; contrast first, saturation after the picture effect, which the
+    converter leaves at normal). A copy; `cam` itself is returned when both are 0."""
+    if cam is None or not (contrast or saturation):
+        return cam
+    out = dict(cam)
+    st = cam.get("stage")
+    lut = list(st["lut_y"]) if st else list(IDC_LUT_Y_IDENTITY)
+    if contrast:
+        lut = idc_contrast_lut(idc_slider(contrast), lut)
+    gains = _cam_gains(cam)
+    if saturation:
+        f = idc_slider(saturation)
+        gains = tuple(idc_toward_limit(g, f, 8) for g in gains)
+    out["lut_y"] = lut
+    out["cb_gain"], out["cr_gain"] = (gains[0], gains[2]), (gains[1], gains[3])
+    if st:
+        out["stage"] = dict(st, lut_y=lut, g68c=gains[0], g68d=gains[1], g68e=gains[2], g68f=gains[3])
+    return out
+
+
+def idc_chroma_factors(amount, cam=None):
+    """IDC's saturation slider as factors on (Cb+, Cb-, Cr+, Cr-): the new gain over the
+    old one (+ moves each gain towards 255, - towards 0; -100 = black and white)."""
+    f = idc_slider(amount)
+    cb_p, cr_p, cb_m, cr_m = _cam_gains(cam)
+    return np.array([idc_toward_limit(g, f, 8) / max(g, 1) for g in (cb_p, cb_m, cr_p, cr_m)],
+                    dtype=np.float32)
+
+
+# ---- IDC's tone curve palette (v21.0.13) --------------------------------------------
+# Four point curves, Y (brightness), R, G and B, each 2 to 7 points on IDC's 0..511
+# grid. IDC (exe 0x48a0a0) turns each point into doubles as v * (1 / 511), runs a
+# smooth cubic through them (0x489860: each inner point's direction from its two
+# neighbours weighted by chord length, handles a third of the chord and never past
+# the next point's x), samples every segment 32 times into a 65536-entry 16-bit
+# table (0x4890a0) and, when it renders (0x502250 and the export writers from 0x5031c0
+# on), looks the 16-bit luma up in the Y table before YCbCr -> RGB, and then each of
+# R, G and B in its own table. Every step below is IDC's, in the same double
+# arithmetic and order, so the tables are IDC's bit for bit.
+
+TONE_CURVE_CHANNELS = (("y", "Brightness"), ("r", "Red"), ("g", "Green"), ("b", "Blue"))
+TONE_CURVE_MAX = 511                     # IDC's grid: 0..511
+TONE_CURVE_POINTS = 7                    # points per curve, ends included
+TONE_CURVE_LINE = ((0, 0), (511, 511))   # a curve that changes nothing
+IDC_CURVE_UNIT = 0.0019569471624266144   # 1 / 511, as IDC multiplies by it
+_IDC_CURVE_ORDER = (1, 2, 3, 0)          # IDC's curve slots 0..3 are R, G, B, Y; ours are Y, R, G, B
+
+
+def clean_tone_curve(v):
+    """A stored tone curve -> the Edit field: () when nothing changes, else four tuples of
+    (x, y) points (Y, R, G, B), x strictly rising, 2..7 points on 0..511. None if v is no curve."""
+    if v is None or v == () or v == []:
+        return ()
+    if not isinstance(v, (list, tuple)) or len(v) != 4:
+        return None
+    out = []
+    for c in v:
+        if not isinstance(c, (list, tuple)) or not 2 <= len(c) <= TONE_CURVE_POINTS:
+            return None
+        pts = []
+        for p in c:
+            if (not isinstance(p, (list, tuple)) or len(p) != 2
+                    or not all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in p)):
+                return None
+            pts.append((int(min(max(round(p[0]), 0), TONE_CURVE_MAX)), int(min(max(round(p[1]), 0), TONE_CURVE_MAX))))
+        if any(b[0] <= a[0] for a, b in zip(pts, pts[1:])):
+            return None
+        out.append(tuple(pts))
+    out = tuple(out)
+    return () if all(c == TONE_CURVE_LINE for c in out) else out
+
+
+def tone_curve_points(curves, i):
+    """Curve i (0 = Y, 1 = R, 2 = G, 3 = B) of an Edit's tone_curve field."""
+    return tuple(curves[i]) if curves else TONE_CURVE_LINE
+
+
+def idc_curve_controls(pts):
+    """IDC's Bezier control list (exe 0x489860) for points [(x, y), ...] on 0..1:
+    P0, P0, in1, P1, out1, ..., Pn, Pn (the two ends have no handles)."""
+    n = len(pts)
+    if n < 2:
+        return []
+    out = [pts[0], pts[0]]
+    third = 0.3333333333333333
+    for i in range(1, n - 1):
+        (ax, ay), (px, py), (cx, cy) = pts[i - 1], pts[i], pts[i + 1]
+        d5, d30, d6, d3 = ax - px, ay - py, cx - px, cy - py
+        d4 = math.sqrt(d30 * d30 + d5 * d5)
+        d2 = math.sqrt(d3 * d3 + d6 * d6)
+        r21, r12 = d2 / d4, d4 / d2
+        tx = d6 * r12 - d5 * r21
+        ty = r12 * d3 - r21 * d30
+        k = 1.0 / math.sqrt(ty * ty + tx * tx)
+        inx, iny = k * d4 * -third * tx, k * d4 * -third * ty
+        ox, oy = k * d2 * third * tx, k * d2 * third * ty
+        a = abs(inx)
+        if 1e-10 < a and abs(d5) < a:
+            s = abs(d5) / a
+            inx, iny = s * inx, s * iny
+        a = abs(ox)
+        if 1e-10 < a and abs(d6) < a:
+            s = abs(d6) / a
+            ox, oy = ox * s, oy * s
+        out += [(px + inx, py + iny), (px, py), (px + ox, py + oy)]
+    out += [pts[-1], pts[-1]]
+    return out
+
+
+def _idc_round16(v):
+    """IDC's (uint)(longlong)ROUND(v) as an int: round half to even; NaN, infinities and
+    values beyond 64 bits give the x87's 'integer indefinite', whose low word is 0."""
+    v = np.asarray(v, dtype=np.float64)
+    ok = np.isfinite(v) & (np.abs(v) < 9.2e18)
+    r = np.where(ok, np.rint(np.where(ok, v, 0.0)), 0.0).astype(np.int64)
+    return (r & 0xffffffff).astype(np.uint32).view(np.int32).astype(np.int64)
+
+
+def idc_curve_lut(points, n=65536):
+    """IDC's 16-bit table for one curve (exe 0x4890a0): points [(x, y), ...] on IDC's
+    0..511 grid -> n uint16 entries. Each segment is sampled at t = k / 32 and the
+    table filled with straight lines between the samples, in IDC's double arithmetic."""
+    pts = [(float(x) * IDC_CURVE_UNIT, float(y) * IDC_CURVE_UNIT) for x, y in points]
+    ctl = idc_curve_controls(pts)
+    lut = np.zeros(n, dtype=np.uint16)
+    d8 = float(n - 1)
+    x_prev, y_prev = 0.0, ctl[0][1]
+    x = x_prev
+    for s in range(len(pts) - 1):
+        (x0, y0), (x1, y1), (x2, y2), (x3, y3) = ctl[3 * s:3 * s + 4]
+        for k in range(1, 33):
+            t = k * 0.03125
+            u = 1.0 - t
+            b0 = u * u * u
+            b1 = u * u * t * 3.0
+            b2 = t * t * u * 3.0
+            b3 = t * t * t
+            x = b0 * x0 + b2 * x2 + b1 * x1 + b3 * x3
+            y = b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3
+            i0 = int(_idc_round16(d8 * x_prev))
+            cnt = int(_idc_round16(d8 * x)) - i0
+            if cnt >= 0:
+                j = np.arange(cnt + 1, dtype=np.float64)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    v = _idc_round16((j * ((y - y_prev) / (x - x_prev)) / d8 + y_prev) * 65535.0)
+                v = np.minimum(np.maximum(v, 0), 0xffff)
+                a, b = max(i0, 0), min(i0 + cnt + 1, n)          # (IDC's points never leave 0..1)
+                if b > a:
+                    lut[a:b] = v[a - i0:b - i0]
+            x_prev, y_prev = x, y
+    if x < 1.0:
+        i0 = max(int(_idc_round16(d8 * x_prev)), 0)
+        v = int(_idc_round16(y_prev * 65535.0))
+        lut[i0:] = 0 if v < 0 else min(v, 0xffff)
+    return lut
+
+
+@functools.lru_cache(maxsize=64)
+def _curve_lut_cached(points):
+    lut = idc_curve_lut(points)
+    lut.setflags(write=False)
+    return lut
+
+
+def idc_tone_luts(curves):
+    """The four tables IDC renders with, in IDC's slot order (R, G, B, Y), as a (4, 65536)
+    uint16 array; None when the curves change nothing."""
+    if not curves:
+        return None
+    luts = [_curve_lut_cached(tuple(tuple(p) for p in tone_curve_points(curves, i))) for i in range(4)]
+    out = np.stack([luts[k] for k in _IDC_CURVE_ORDER])
+    ident = np.arange(65536, dtype=np.uint16)
+    if all(np.array_equal(t, ident) for t in out):
+        return None
+    return out
+
+
+def _lut_lerp(lut, x):
+    """lut (65536 entries, 16-bit units) at float positions x (16-bit units), straight
+    lines between entries; float32, 16-bit units."""
+    x = np.clip(x, 0.0, 65535.0)
+    i = np.minimum(x.astype(np.int32), 65534)
+    f = (x - i).astype(np.float32)
+    lo = lut[i].astype(np.float32)
+    return lo + (lut[i + 1].astype(np.float32) - lo) * f
+
+
+def apply_tone_luts_encoded(enc, luts):
+    """IDC's tone curve on a finished sRGB-encoded picture (..., 3), 0..1, as IDC's renderer
+    has it: the Y table on the Rec.601 luma (R, G and B move together, so the colour
+    differences stay), clipped as its YCbCr -> RGB clips, then the R, G and B tables."""
+    k = np.float32(65535.0)
+    y = enc @ LUMA_601
+    enc = enc + ((_lut_lerp(luts[3], y * k) / k) - y)[..., None]
+    np.clip(enc, 0.0, 1.0, out=enc)
+    out = np.empty_like(enc)
+    for c in range(3):
+        out[..., c] = _lut_lerp(luts[c], enc[..., c] * k) / k
+    return out
+
+
+def _fast_guided(guide, src, r, eps, sub=1):
+    """Guided filter, worked out on a copy shrunk `sub` times (He's fast guided filter):
+    the coefficients are smooth, so they are enlarged again and applied at full size."""
+    if sub > 1 and min(guide.shape) >= 8 * sub:
+        h, w = guide.shape
+        hh, ww = h // sub * sub, w // sub * sub
+        g_s = block_mean(guide[:hh, :ww, None], sub)[..., 0]
+        s_s = block_mean(src[:hh, :ww, None], sub)[..., 0]
+        rr = max(1, int(round(r / sub)))
+    else:
+        g_s, s_s, rr, sub = guide, src, max(1, int(round(r))), 1
+    box = lambda z: uniform_filter(z, size=2 * rr + 1, mode="mirror")
+    mg, ms = box(g_s), box(s_s)
+    a = (box(g_s * s_s) - mg * ms) / (box(g_s * g_s) - mg * mg + np.float32(eps))
+    b = ms - a * mg
+    a, b = box(a), box(b)
+    if sub > 1:
+        h, w = guide.shape
+        a, b = _enlarge(a, w, h), _enlarge(b, w, h)
+    return (a * guide + b).astype(np.float32)
+
+
+def _enlarge(a, w, h):
+    """A smooth float plane enlarged to w x h (bilinear, pixel centres aligned)."""
+    return np.asarray(Image.fromarray(np.ascontiguousarray(a, dtype=np.float32), mode="F")
+                      .resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32)
+
+
+def dehaze(lin, amount, scale=1.0):
+    """Haze removal by the dark-channel prior (He, Sun and Tang 2009) on linear light:
+    the haze's colour comes from the haziest part of the picture, and how much of it
+    lies over each area from the darkest colour nearby. + takes that much away (at
+    +100 nearly all of it), - lays an even veil of it over the picture."""
+    a = float(np.clip(amount, -100, 100)) / 100.0
+    if not a:
+        return lin
+    h, w = lin.shape[:2]
+    k = max(1, min(h, w) // 400)                       # haze is smooth: estimate it on a small copy
+    small = block_mean(lin[:h // k * k, :w // k * k], k) if k > 1 else lin
+    dark = small.min(axis=2)
+    r = max(1, int(round(min(small.shape[:2]) * 0.02)))
+    dark_min = minimum_filter(dark, size=2 * r + 1, mode="nearest")
+    top = dark_min >= np.quantile(dark_min, 0.999)
+    air = small[top].mean(axis=0) if top.any() else np.ones(3, np.float32)
+    air = np.clip(air, 0.25, 1.0).astype(np.float32)
+    if a < 0:                                          # add haze: an even veil of the haze colour
+        v = np.float32(0.5 * -a)
+        return (lin * (1 - v) + air * v).astype(np.float32)
+    omega = np.float32(0.95 * a)
+    t = 1.0 - omega * minimum_filter((small / air).min(axis=2), size=2 * r + 1, mode="nearest")
+    y = small @ LUMA_601
+    t = _fast_guided(y.astype(np.float32), t.astype(np.float32), 2 * r, 1e-3)
+    if k > 1:                                          # back to full size
+        t = _enlarge(t, w, h)
+    t = np.maximum(t, np.float32(0.1))[..., None]
+    out = (lin - air) / t + air
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def _strips_run(fn, h, parallel=True, strip=256):
+    """fn(a, b) for horizontal strips of rows a..b, on the develop threads."""
+    starts = list(range(0, h, strip))
+    if not parallel or len(starts) == 1 or getattr(_ON_ONE_THREAD, "on", False):
+        for y0 in starts:
+            fn(y0, min(h, y0 + strip))
+        return
+    list(_develop_pool().map(lambda y0: fn(y0, min(h, y0 + strip)), starts))
+
+
+def apply_basic(lin, edit, scale=1.0, cam=None, parallel=True, processor=False):
+    """The tone and presence sliders on a finished linear picture (h, w, 3), 0..1.
+    processor=True: the camera's colour processor rendered the picture with IDC's
+    contrast and saturation registers and its tone curve already (sony_dsp_setup), so
+    those three are left out here. Otherwise IDC's tone curve comes last, after the
+    saturation, on the sRGB-encoded picture as IDC's renderer has it."""
+    contrast = 0 if processor else getattr(edit, "contrast", 0)
+    saturation = 0 if processor else getattr(edit, "saturation", 0)
+    luts = None if processor else idc_tone_luts(getattr(edit, "tone_curve", ()))
+    if not (contrast or saturation or luts is not None
+            or any(getattr(edit, f, 0) for f in BASIC_FIELDS if f not in ("contrast", "saturation"))):
+        return lin
+    scale = max(float(scale), 0.05)
+    if edit.dehaze:
+        lin = dehaze(lin, edit.dehaze, scale)
+    h, w = lin.shape[:2]
+    g = np.empty((h, w, 3), dtype=np.float32)
+    y = np.empty((h, w), dtype=np.float32)
+    ytab = idc_luma_table(idc_contrast_lut(idc_slider(contrast))) if contrast else None
+    k_in = np.float32(IDC_LUMA_IN)
+
+    def to_gamma(a, b):                                 # gamma-2.2 picture and its luma, after IDC's contrast
+        part = np.clip(lin[a:b], 0.0, 1.0)
+        if ytab is not None:                            # IDC's luma table on the sRGB-encoded luma, as its
+            enc = encode_trc(part, "srgb")              # processor has it: R, G and B move together, so the
+            ye = enc @ LUMA_601                         # colour differences stay
+            enc += (np.interp(ye * k_in, IDC_LUT_Y_X, ytab).astype(np.float32) / k_in - ye)[..., None]
+            part = srgb_decode(np.clip(enc, 0.0, 1.0))
+        part = np.power(part, np.float32(1.0 / 2.2))
+        g[a:b], y[a:b] = part, part @ LUMA_601
+
+    _strips_run(to_gamma, h, parallel)
+    tonal = bool(edit.tone_highlights or edit.tone_shadows or edit.whites or edit.blacks or edit.clarity
+                 or edit.texture)
+    # the areas' brightness: edge-preserving blurs, worked out on small copies
+    base_hs = (_fast_guided(y, y, 64.0 * scale, 0.02, sub=max(1, int(round(8 * scale))))
+               if edit.tone_highlights or edit.tone_shadows else None)
+    base_cl = (_fast_guided(y, y, 24.0 * scale, 0.004, sub=max(1, int(round(4 * scale))))
+               if edit.clarity else None)
+    s1, s2 = max(0.35, 0.8 * scale), max(0.7, 3.0 * scale)
+    halo = int(4 * s2) + 1
+    sh, hh = np.float32(edit.tone_shadows / 100.0), np.float32(edit.tone_highlights / 100.0)
+    wh, bl = np.float32(0.25 * edit.whites / 100.0), np.float32(0.15 * edit.blacks / 100.0)
+    cl, tx = np.float32(0.8 * edit.clarity / 100.0), np.float32(edit.texture / 100.0)
+    sat = idc_chroma_factors(saturation, cam) if saturation else None
+    out = np.empty((h, w, 3), dtype=np.float32)
+
+    def finish(a, b):
+        gg, yy = g[a:b], y[a:b]
+        if tonal:
+            yn = yy.copy()
+            if base_hs is not None:                     # highlights / shadows: by the area's brightness
+                bb = base_hs[a:b]
+                if sh:
+                    yn += np.float32(0.35) * sh * _smoothstep(0.0, 0.15, bb) * (1 - _smoothstep(0.15, 0.65, bb))
+                if hh:
+                    yn += np.float32(0.25) * hh * _smoothstep(0.35, 0.85, bb)
+            if wh:                                      # whites / blacks: the ends of the tone range
+                yn += wh * np.clip((yn - np.float32(0.3)) / np.float32(0.7), 0.0, 1.0) ** 2
+            if bl:
+                yn += bl * np.clip((np.float32(0.5) - yn) / np.float32(0.5), 0.0, 1.0) ** 2
+            if cl:                                      # clarity: mid-tone local contrast, edges kept
+                bc = base_cl[a:b]
+                d = yy - bc
+                if cl > 0:                              # the faintest ripples are noise: leave them
+                    d = d * (d * d / (d * d + np.float32(0.008 ** 2)))
+                yn += cl * d * (1.0 - (2.0 * np.clip(bc, 0.0, 1.0) - 1.0) ** 2)
+            if tx:                                      # texture: fine detail between noise and edges
+                a2, b2 = max(0, a - halo), min(h, b + halo)
+                ys = y[a2:b2]
+                band = (gaussian_filter(ys, s1, mode="mirror") - gaussian_filter(ys, s2, mode="mirror"))[a - a2:b - a2]
+                if tx > 0:
+                    band = band / (1.0 + (band / np.float32(0.04)) ** 2)   # strong edges are left alone
+                yn += tx * band
+            # brightness changes keep hue and saturation (R, G and B scaled together; added
+            # instead in the deepest shadows, where a ratio would only amplify noise)
+            wr = _smoothstep(0.0, 0.03, yy)
+            ratio = yn / np.maximum(yy, np.float32(1e-4))
+            gg = gg * (1 + (ratio - 1) * wr)[..., None] + ((yn - yy) * (1 - wr))[..., None]
+            m = gg.max(axis=2)
+            over = m > 1.0
+            if over.any():                              # too bright for one channel: towards white
+                yc = np.clip(yn, 0.0, 1.0)
+                k = np.where(over, np.clip((1.0 - yc) / np.maximum(m - yc, 1e-6), 0.0, 1.0), 1.0)
+                gg = yc[..., None] + (gg - yc[..., None]) * k[..., None]
+        gg = np.power(np.clip(gg, 0.0, 1.0), np.float32(2.2))
+        if sat is not None:                             # saturation: IDC's new colour-difference gains over
+            enc = encode_trc(gg, "srgb")                # the old ones, on the sRGB-encoded YCbCr its
+            yy = enc @ LUMA_601                         # processor puts out
+            cb = enc[..., 2] - yy
+            cr = enc[..., 0] - yy
+            cb *= np.where(cb >= 0, sat[0], sat[1])
+            cr *= np.where(cr >= 0, sat[2], sat[3])
+            r_, b_ = yy + cr, yy + cb
+            enc = np.stack([r_, (yy - LUMA_601[0] * r_ - LUMA_601[2] * b_) / LUMA_601[1], b_], axis=-1)
+            gg = srgb_decode(np.clip(enc, 0.0, 1.0))
+        if luts is not None:                            # IDC's tone curve, last, as its renderer has it
+            gg = srgb_decode(apply_tone_luts_encoded(encode_trc(gg, "srgb"), luts))
+        out[a:b] = gg
+
+    _strips_run(finish, h, parallel)
+    return out
+
+
+# ---- local adjustments: brush, linear and radial masks (v21.0.11) ----------------
+# A mask is a plain dict, never changed in place (edits share them with their undo
+# history). Positions are fractions of the sensor frame as the camera recorded it
+# (before any turn, flip or straighten), so a mask stays on its subject when the
+# picture is turned; lengths are fractions of that frame's long edge.
+#   {"kind": "linear", "a": [s, t], "b": [s, t]}        full effect at a, none from b on
+#   {"kind": "radial", "c": [s, t], "rx": r, "ry": r, "angle": degrees, "feather": 0..100}
+#   {"kind": "brush", "strokes": [{"pts": [[s, t], ...], "size": r, "feather": 0..100, "erase": bool}]}
+# plus "name", "on", "invert" and "adj" (MASK_ADJ values).
+MASK_KINDS = ("brush", "linear", "radial")
+MASK_ADJ = (("exposure", "Exposure", -4.0, 4.0), ("contrast", "Contrast", -100, 100),
+            ("highlights", "Highlights", -100, 100), ("shadows", "Shadows", -100, 100),
+            ("whites", "Whites", -100, 100), ("blacks", "Blacks", -100, 100),
+            ("temp", "Temperature", -100, 100), ("tint", "Tint", -100, 100),
+            ("saturation", "Saturation", -100, 100), ("texture", "Texture", -100, 100),
+            ("clarity", "Clarity", -100, 100), ("dehaze", "Dehaze", -100, 100))
+_MASK_BASIC = {"contrast": "contrast", "highlights": "tone_highlights", "shadows": "tone_shadows",
+               "whites": "whites", "blacks": "blacks", "texture": "texture", "clarity": "clarity",
+               "dehaze": "dehaze", "saturation": "saturation"}
+
+
+def new_mask(kind, name, **geometry):
+    m = {"kind": kind, "name": name, "on": True, "invert": False,
+         "adj": {k: (0.0 if k == "exposure" else 0) for k, _l, _lo, _hi in MASK_ADJ}}
+    if kind == "linear":
+        m.update(a=[0.5, 0.25], b=[0.5, 0.6])
+    elif kind == "radial":
+        m.update(c=[0.5, 0.5], rx=0.2, ry=0.15, angle=0.0, feather=50)
+    else:
+        m.update(strokes=[])
+    m.update(geometry)
+    return m
+
+
+def clean_masks(data):
+    """Masks as stored (edits file, presets): anything malformed is left out, numbers clamped."""
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)  # noqa: E731
+
+    def point(v):
+        if isinstance(v, (list, tuple)) and len(v) == 2 and all(num(x) for x in v):
+            return [float(min(max(v[0], -2.0), 3.0)), float(min(max(v[1], -2.0), 3.0))]
+        return None
+    out = []
+    for m in data if isinstance(data, (list, tuple)) else []:
+        if not isinstance(m, dict) or m.get("kind") not in MASK_KINDS:
+            continue
+        kind = m["kind"]
+        c = new_mask(kind, str(m.get("name", kind.capitalize()))[:40])
+        c["on"] = m.get("on") is not False
+        c["invert"] = m.get("invert") is True
+        adj = m.get("adj") if isinstance(m.get("adj"), dict) else {}
+        for k, _l, lo, hi in MASK_ADJ:
+            v = adj.get(k)
+            if num(v):
+                c["adj"][k] = float(min(max(v, lo), hi)) if k == "exposure" else int(round(min(max(v, lo), hi)))
+        if kind == "linear":
+            a, b = point(m.get("a")), point(m.get("b"))
+            if a is None or b is None or (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 < 1e-10:
+                continue
+            c["a"], c["b"] = a, b
+        elif kind == "radial":
+            ctr = point(m.get("c"))
+            if ctr is None or not all(num(m.get(k)) for k in ("rx", "ry")):
+                continue
+            c["c"] = ctr
+            c["rx"], c["ry"] = (float(min(max(m[k], 1e-3), 4.0)) for k in ("rx", "ry"))
+            c["angle"] = float(m["angle"]) % 360.0 if num(m.get("angle")) else 0.0
+            c["feather"] = int(min(max(m["feather"], 0), 100)) if num(m.get("feather")) else 50
+        else:
+            strokes = []
+            for st in m.get("strokes", []) if isinstance(m.get("strokes"), list) else []:
+                if not isinstance(st, dict) or not num(st.get("size")):
+                    continue
+                pts = [q for q in (point(v) for v in st.get("pts", [])) if q is not None] \
+                    if isinstance(st.get("pts"), list) else []
+                if pts:
+                    strokes.append({"pts": pts[:20000], "size": float(min(max(st["size"], 1e-4), 1.0)),
+                                    "feather": int(min(max(st.get("feather", 50), 0), 100))
+                                    if num(st.get("feather")) else 50,
+                                    "erase": st.get("erase") is True})
+            c["strokes"] = strokes[:2000]
+        out.append(c)
+    return tuple(out[:64])
+
+
+def mask_active(m):
+    return bool(m.get("on", True)) and any(v for v in m.get("adj", {}).values())
+
+
+def masks_key(masks):
+    """Something hashable that changes whenever the masks do (for the preview's caches)."""
+    return json.dumps(masks, sort_keys=True, separators=(",", ":")) if masks else ""
+
+
+def _ramp(x, lo, hi):
+    """1 below lo, 0 above hi, smooth in between (float32)."""
+    if hi - lo < 1e-6:
+        return (x < hi).astype(np.float32)
+    t = np.clip((x - lo) / np.float32(hi - lo), 0.0, 1.0)
+    return (1.0 - t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+
+def _brush_raster(strokes, h, w):
+    """Painted strokes as weights 0..1 on an h x w sensor frame: each stroke adds (its
+    soft-edged line, at its size and feather) or, with erase, takes away."""
+    acc = np.zeros((h, w), dtype=np.float32)
+    L = float(max(h, w))
+    for st in strokes:
+        r = max(0.5, st["size"] * L)
+        inner = r * (1.0 - st["feather"] / 100.0)
+        pts = [(p[0] * w, p[1] * h) for p in st["pts"]]
+        keep = [pts[0]]                       # points closer than a quarter of the radius add nothing
+        for q in pts[1:]:
+            if (q[0] - keep[-1][0]) ** 2 + (q[1] - keep[-1][1]) ** 2 >= (0.25 * r) ** 2:
+                keep.append(q)
+        if len(pts) > 1 and keep[-1] != pts[-1]:
+            keep.append(pts[-1])
+        segs = list(zip(keep, keep[1:])) if len(keep) > 1 else [(keep[0], keep[0])]
+        xs, ys = [q[0] for q in keep], [q[1] for q in keep]
+        x0, x1 = max(0, int(min(xs) - r - 1)), min(w, int(max(xs) + r + 2))
+        y0, y1 = max(0, int(min(ys) - r - 1)), min(h, int(max(ys) + r + 2))
+        if x0 >= x1 or y0 >= y1:
+            continue
+        stroke = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+        for (ax, ay), (bx, by) in segs:
+            sx0, sx1 = max(x0, int(min(ax, bx) - r - 1)), min(x1, int(max(ax, bx) + r + 2))
+            sy0, sy1 = max(y0, int(min(ay, by) - r - 1)), min(y1, int(max(ay, by) + r + 2))
+            if sx0 >= sx1 or sy0 >= sy1:
+                continue
+            X = np.arange(sx0, sx1, dtype=np.float32)[None, :] + np.float32(0.5)
+            Y = np.arange(sy0, sy1, dtype=np.float32)[:, None] + np.float32(0.5)
+            dx, dy = bx - ax, by - ay
+            n = dx * dx + dy * dy
+            if n > 1e-9:
+                t = np.clip(((X - ax) * dx + (Y - ay) * dy) / np.float32(n), 0.0, 1.0)
+                d = np.hypot(X - (ax + t * dx), Y - (ay + t * dy))
+            else:
+                d = np.hypot(X - ax, Y - ay)
+            sub = stroke[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0]
+            np.maximum(sub, _ramp(d, inner, r), out=sub)
+        tgt = acc[y0:y1, x0:x1]
+        if st["erase"]:
+            tgt *= 1.0 - stroke
+        else:
+            np.maximum(tgt, stroke, out=tgt)
+    return acc
+
+
+def mask_raster(m, h, w):
+    """A mask's weights 0..1 on an h x w sensor frame (as the camera recorded it)."""
+    L = float(max(h, w))
+    if m["kind"] == "brush":
+        out = _brush_raster(m["strokes"], h, w)
+    else:
+        X = np.arange(w, dtype=np.float32)[None, :] + np.float32(0.5)
+        Y = np.arange(h, dtype=np.float32)[:, None] + np.float32(0.5)
+        if m["kind"] == "linear":
+            ax, ay, bx, by = m["a"][0] * w, m["a"][1] * h, m["b"][0] * w, m["b"][1] * h
+            dx, dy = bx - ax, by - ay
+            n = max(dx * dx + dy * dy, 1e-9)
+            t = (X - ax) * np.float32(dx / n) + (Y - ay) * np.float32(dy / n)
+            out = _ramp(t, 0.0, 1.0)
+        else:
+            cx, cy = m["c"][0] * w, m["c"][1] * h
+            rx, ry = max(m["rx"] * L, 0.5), max(m["ry"] * L, 0.5)
+            a = math.radians(m["angle"])
+            ca, sa = np.float32(math.cos(a)), np.float32(math.sin(a))
+            u = ((X - cx) * ca + (Y - cy) * sa) / np.float32(rx)
+            v = (-(X - cx) * sa + (Y - cy) * ca) / np.float32(ry)
+            d = np.sqrt(u * u + v * v)
+            f = m["feather"] / 100.0
+            out = _ramp(d, 1.0 - f, 1.0)
+    if m.get("invert"):
+        out = 1.0 - out
+    return out.astype(np.float32, copy=False)
+
+
+_MASK_CACHE = collections.OrderedDict()
+_MASK_LOCK = threading.Lock()
+
+
+def mask_weights(m, shape, place=None):
+    """A mask's weights for a picture of `shape` (h, w). place None: the picture is the
+    sensor frame as it lies. Otherwise (rot_k, flip, (x0, y0, ow, oh)): the picture is
+    the window at x0, y0 of the frame turned and flipped to size ow x oh."""
+    h, w = shape
+    if place is None:
+        rot, flip, win = 0, False, None
+        sh, sw = h, w
+    else:
+        rot, flip, win = int(place[0] or 0) % 4, bool(place[1]), place[2]
+        ow, oh = win[2], win[3]
+        sw, sh = (oh, ow) if rot % 2 else (ow, oh)
+    key = (masks_key([m]), h, w, rot, flip, tuple(win) if win else None)
+    with _MASK_LOCK:
+        hit = _MASK_CACHE.get(key)
+        if hit is not None:
+            _MASK_CACHE.move_to_end(key)
+            return hit
+    raster = mask_raster(m, sh, sw)
+    if place is not None:
+        x0, y0 = win[0], win[1]
+        raster = np.ascontiguousarray(apply_orientation(raster, rot, flip)[y0:y0 + h, x0:x0 + w])
+    with _MASK_LOCK:
+        _MASK_CACHE[key] = raster
+        while len(_MASK_CACHE) > 12:
+            _MASK_CACHE.popitem(last=False)
+    return raster
+
+
+def _local_gains(temp, tint):
+    """Per-channel gains for a mask's temperature / tint (-100..100), brightness kept."""
+    k = 0.45 / 100.0
+    g = np.array([2.0 ** (k * temp), 2.0 ** (-k * tint * 0.8), 2.0 ** (-k * temp)], dtype=np.float32)
+    return g / np.float32(float(g @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)))
+
+
+def _soft_gain(lin, gains):
+    """Multiply linear RGB, easing whatever would pass white into it (hue kept) rather than clipping."""
+    out = lin * gains
+    m = out.max(axis=2)
+    t = np.float32(0.8)
+    over = m > t
+    if over.any():
+        mo = m[over]
+        k = (t + (1.0 - t) * (1.0 - np.exp(-(mo - t) / (1.0 - t)))) / mo
+        out[over] *= k[:, None]
+    return out
+
+
+def local_adjust(lin, adj, scale=1.0, cam=None, parallel=True):
+    """One mask's adjustments on (a part of) the finished linear picture."""
+    out = lin
+    ev, temp, tint = float(adj.get("exposure", 0.0)), adj.get("temp", 0), adj.get("tint", 0)
+    if temp or tint or ev:
+        gains = _local_gains(temp, tint) * np.float32(2.0 ** ev)
+        out = _soft_gain(out, gains) if (ev > 0 or temp or tint) else out * gains
+    e = Edit()
+    for k, f in _MASK_BASIC.items():
+        setattr(e, f, int(adj.get(k, 0)))
+    if basic_active(e):
+        out = apply_basic(np.clip(out, 0.0, 1.0), e, scale, cam, parallel=parallel)
+    return np.clip(out, 0.0, 1.0)
+
+
+def apply_masks(lin, masks, scale=1.0, cam=None, place=None, parallel=True):
+    """Every switched-on mask with adjustments, in order, on the finished picture: its
+    adjustments are worked out where the mask reaches (with room around it for the
+    local-contrast filters) and blended in by the mask's weights."""
+    h, w = lin.shape[:2]
+    for m in masks:
+        if not mask_active(m):
+            continue
+        wt = mask_weights(m, (h, w), place)
+        rows = np.flatnonzero(wt.max(axis=1) > 1.0 / 1024)
+        if rows.size == 0:
+            continue
+        cols = np.flatnonzero(wt[rows[0]:rows[-1] + 1].max(axis=0) > 1.0 / 1024)
+        pad = int(96 * max(scale, 0.05)) + 4
+        y0, y1 = max(0, rows[0] - pad), min(h, rows[-1] + 1 + pad)
+        x0, x1 = max(0, cols[0] - pad), min(w, cols[-1] + 1 + pad)
+        sub = lin[y0:y1, x0:x1]
+        adj = local_adjust(sub, m["adj"], scale, cam, parallel)
+        k = wt[y0:y1, x0:x1, None]
+        lin[y0:y1, x0:x1] = sub + k * (adj - sub)
+    return lin
+
+
 def develop_finished(rgbe, edit, wb, cam_to_rgb, dsp=None, scale=1.0, oog=None, parallel=True,
-                     scale12=None, exact=False):
-    """develop() plus the whole-picture steps: fringe removal, then colour noise
-    reduction. `scale` = this picture's size relative to the full-resolution
-    frame. `oog`: optional list that receives the out-of-gamut mask. `parallel`
-    False keeps everything on the calling thread."""
+                     scale12=None, exact=False, place=None, masks=True):
+    """develop() plus the whole-picture steps: fringe removal, colour noise
+    reduction, the tone and presence sliders, then the masks. `scale` = this
+    picture's size relative to the full-resolution frame. `oog`: optional list that
+    receives the out-of-gamut mask. `parallel` False keeps everything on the calling
+    thread. `place`: where the picture lies in the sensor frame, for the masks (see
+    mask_weights); None for the frame as the camera recorded it. masks=False stops
+    before the masks."""
     mask = np.zeros(rgbe.shape[:2], dtype=bool) if oog is not None else None
     lin = develop(rgbe, edit, wb, cam_to_rgb, dsp=dsp, oog=mask, parallel=parallel, scale12=scale12,
                   exact=exact)
@@ -3475,6 +4543,13 @@ def develop_finished(rgbe, edit, wb, cam_to_rgb, dsp=None, scale=1.0, oog=None, 
         lin = remove_fringes(lin, edit.defringe, scale, parallel=parallel)
     if getattr(edit, "chroma_nr", 0):
         lin = reduce_chroma_noise(lin, edit.chroma_nr, scale, parallel=parallel)
+    if basic_active(edit):
+        lin = apply_basic(lin, edit, scale, dsp[0] if dsp is not None else None, parallel=parallel,
+                          processor=dsp is not None)
+    if masks and any(mask_active(m) for m in getattr(edit, "masks", ())):
+        if not lin.flags.writeable:
+            lin = lin.copy()
+        lin = apply_masks(lin, edit.masks, scale, dsp[0] if dsp is not None else None, place, parallel)
     return lin
 
 
@@ -4103,7 +5178,8 @@ class ExportOptions:
     dng_own_profile: bool = True        # name the camera so that Lightroom must use the embedded matrices
     dng_linear_curve: bool = False      # embed a straight tone curve (render like this app, no added contrast)
     dng_look: str = "none"              # embed a Sony look profile: none | real | standard
-    suffix: str = ""
+    name_template: str = "{name}"       # the file name, see NAME_TOKENS (v21.0.10)
+    suffix: str = ""                    # older versions' name suffix: folded into name_template when loaded
     out_dir: str = ""                   # "" = next to the source file
     overwrite: bool = False
 
@@ -4184,22 +5260,32 @@ def read_dcp_tags(path):
     return _DCP_TAGS[key]
 
 
-def dng_look_tags(look, sensor, black, white, neutral):
+def dng_look_exposure(sensor, black, white, neutral):
+    """The shot's exposure relative to the Sony looks' profiles, in EV: IDC's digital gain
+    and the G output of its matrix for this white. 0 for a file without camera registers."""
+    cam = sensor.get("camera")
+    if cam is None:
+        return 0.0
+    n = np.asarray(neutral, dtype=np.float64)
+    n = n / n.max()
+    g = float((cam["matrix"].astype(np.float64) @ (n * cam["pregain"].astype(np.float64)))[1])
+    k = (float(white) - float(np.mean(black))) * DSP_INPUT_SCALE
+    return math.log2(float(cam["gain"]) * g * k / (DCP_REF_G * DCP_REF_K))
+
+
+def dng_look_tags(look, sensor, black, white, neutral, ev_in_data=0.0):
     """Tags that embed a Sony look in a DNG: everything in its camera profile
     except the camera name, the white balance as AsShotNeutral, and the shot's
-    exposure relative to the profile as BaselineExposure (IDC's digital gain and
-    the G output of its matrix for this white, in the 0.01 EV steps the DNG SDK
-    keeps). Applied last, they replace the converter's own matrices."""
+    exposure relative to the profile (dng_look_exposure) as BaselineExposure, in the
+    0.01 EV steps the DNG SDK keeps, less `ev_in_data`, the part the caller has already
+    applied to the pixel values. Applied last, they replace the converter's own matrices."""
     tags = dict(read_dcp_tags(dcp_path(look)))
     tags.pop(50708, None)                                    # UniqueCameraModel: the DNG names its camera
     n = np.asarray(neutral, dtype=np.float64)
     n = n / n.max()
     tags[50728] = _rationals(n, 1000000)                     # AsShotNeutral
-    cam = sensor.get("camera")
-    if cam is not None:
-        g = float((cam["matrix"].astype(np.float64) @ (n * cam["pregain"].astype(np.float64)))[1])
-        k = (float(white) - float(np.mean(black))) * DSP_INPUT_SCALE
-        ev = math.log2(float(cam["gain"]) * g * k / (DCP_REF_G * DCP_REF_K))
+    if sensor.get("camera") is not None:
+        ev = dng_look_exposure(sensor, black, white, neutral) - float(ev_in_data)
         tags[50730] = _rationals([round(ev, 2)], 100, signed=True)      # BaselineExposure
     return tags
 
@@ -4231,7 +5317,7 @@ def export_summary(opts):
     fmt = opts.fmt
     name = EXPORT_FORMATS[fmt][0].split("  (")[0]
     if fmt == "dng":
-        return f"DNG  \u00B7  {'linear' if opts.dng_kind == 'linear' else 'mosaic'}  \u00B7  stays raw"
+        return f"DNG, {'linear' if opts.dng_kind == 'linear' else 'mosaic'}, stays raw"
     parts = [f"{name} {BIT_LABELS[opts.effective_bits()]}", COLOR_SPACES[opts.effective_space()]["label"]]
     field = QUALITY_FIELD.get(fmt)
     if fmt == "exr":
@@ -4251,7 +5337,7 @@ def export_summary(opts):
             parts.append(f"{dict(SIZE_MODES)[opts.size_mode].lower()} {opts.long_edge} px")
     if opts.sharpen != "none":
         parts.append(f"{dict(SHARPEN_MODES)[opts.sharpen].lower()} sharpening")
-    return "  \u00B7  ".join(parts)
+    return ", ".join(parts)
 
 
 def _png_chunk(kind, data):
@@ -4610,6 +5696,8 @@ def export_dng(sensor, edit, opts, dst, meta=None):
     white = float(sensor["white"])
     neutral = 1.0 / np.asarray(wb_from_temp_tint(e.temp, e.tint), dtype=np.float64)     # largest = 1
     cmap = sensor["cmap"]
+    look = opts.dng_look if opts.dng_look in DCP_FILES and dcp_path(opts.dng_look) else None
+    ev_in_data = 0.0
 
     if opts.dng_kind == "mosaic":
         data = np.clip(np.rint(sensor_mosaic(sensor, e.hot_pixels)), 0, 65535).astype(np.uint16)
@@ -4636,6 +5724,15 @@ def export_dng(sensor, edit, opts, dst, meta=None):
         fh, fw = dn.shape[:2]
         rect = crop_to_pixels(effective_crop(e.crop, e.straighten, fw, fh), fw, fh)
         dn = rotate_crop(dn, e.straighten, rect, order=3)
+        if look is not None:
+            # A shot that IDC renders darker than the profile's reference (digital gain under
+            # 1, as on DSC00675) is darkened in the pixel values, as IDC does, not through a
+            # negative BaselineExposure: raw converters keep white at white for negative
+            # exposure, which brightened such a shot's highlights by about 1/255.
+            ev_in_data = min(0.0, dng_look_exposure(sensor, black, white, neutral))
+            if ev_in_data < 0.0:
+                b = black.astype(np.float32)
+                dn = (dn - b) * np.float32(2.0 ** ev_in_data) + b
         gain = max(1, min(4, int(65535 // white)))           # keep fractions of a DN from the interpolation
         data = np.clip(np.rint(dn * gain), 0, 65535).astype(np.uint16)
         del dn
@@ -4677,12 +5774,11 @@ def export_dng(sensor, edit, opts, dst, meta=None):
     })
     if sensor.get("path"):
         tags[50827] = _ascii_tag(os.path.basename(sensor["path"]))      # OriginalRawFileName
-    look = opts.dng_look if opts.dng_look in DCP_FILES and dcp_path(opts.dng_look) else None
     if opts.dng_linear_curve and look is None:
         tags[50940] = (11, (0.0, 0.0, 1.0, 1.0))             # ProfileToneCurve: straight line
         tags[51110] = (4, (1,))                              # DefaultBlackRender: none
     if look is not None:                                     # the Sony look's camera profile
-        tags.update(dng_look_tags(look, sensor, black, white, neutral))
+        tags.update(dng_look_tags(look, sensor, black, white, neutral, ev_in_data))
     write_raw_tiff(dst, data, tags, {_TAG_EXIF_IFD: out_meta["exif"], _TAG_GPS_IFD: out_meta["gps"]})
     return shown
 
@@ -4780,9 +5876,10 @@ def develop_export(sensor, edit, opts, oog=None):
         if abs(edit.straighten) < 1e-3 and not edit.highlights:
             x0, y0, x1, y1 = rect
             lin = develop_finished(rgbe[y0:y1, x0:x1], edit, wb, matrix, dsp=dsp, scale=scale, oog=oog,
-                                   scale12=s12)
+                                   scale12=s12, place=(edit.rot_k, edit.flip, (x0, y0, w, h)))
         else:                   # (highlight reconstruction looks at the whole frame, like the preview)
-            full = develop_finished(rgbe, edit, wb, matrix, dsp=dsp, scale=scale, oog=oog, scale12=s12)
+            full = develop_finished(rgbe, edit, wb, matrix, dsp=dsp, scale=scale, oog=oog, scale12=s12,
+                                    place=(edit.rot_k, edit.flip, (0, 0, w, h)))
             lin = rotate_crop(full, edit.straighten, rect, order=3)
             del full
             np.clip(lin, 0.0, 1.0, out=lin)
@@ -4840,14 +5937,57 @@ def export_image(sensor, edit, opts, dst, meta=None):
     return w, h, used
 
 
-def export_path_for(src_path, opts):
-    """Destination file name for a source raw, never silently overwriting unless asked."""
+def capture_time(path):
+    """When the picture was taken (EXIF DateTimeOriginal, else IFD0 DateTime) as a
+    datetime, or None. Reads the file's header, so it belongs on a background thread."""
+    meta = read_metadata(path)
+    text = _ascii(meta["exif"].get(36867)) or _ascii(meta["ifd0"].get(306))
+    try:
+        return datetime.datetime.strptime(text[:19], "%Y:%m:%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+# Export file names (v21.0.10): a template with these tokens, as (token, button label, what it becomes).
+NAME_TOKENS = (("{name}", "Name", "the raw file's name"), ("{date}", "Date", "the date taken, 2026-10-13"),
+               ("{time}", "Time", "the time taken, 10-58-54"), ("{num}", "Number", "001, 002 … in this export"),
+               ("{folder}", "Folder", "the raw file's folder"))
+_BAD_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def export_stem(src_path, opts, index=1, taken=None):
+    """The exported file's name without extension: opts.name_template with its tokens
+    filled in. taken: the capture time when the caller knows it (otherwise it is read
+    from the raw, or the file's date is used, but only when the template needs it)."""
+    template = (opts.name_template or "{name}") + (opts.suffix or "")
+    name = os.path.splitext(os.path.basename(src_path))[0]
+    if taken is None and re.search(r"\{(date|time)\}", template, re.IGNORECASE):
+        taken = capture_time(src_path) if os.path.isfile(src_path) else None
+        if taken is None:
+            try:
+                taken = datetime.datetime.fromtimestamp(os.path.getmtime(src_path))
+            except OSError:
+                taken = datetime.datetime.now()
+    values = {"name": name, "num": f"{max(0, int(index)):03d}",
+              "folder": os.path.basename(os.path.dirname(os.path.abspath(src_path))) or "raw"}
+    if taken is not None:
+        values["date"] = taken.strftime("%Y-%m-%d")
+        values["time"] = taken.strftime("%H-%M-%S")
+    out = re.sub(r"\{(\w+)\}", lambda m: values.get(m.group(1).lower(), m.group(0)), template)
+    out = _BAD_NAME_CHARS.sub("-", out).strip().rstrip(". ")
+    return out or name
+
+
+def export_path_for(src_path, opts, index=1, taken=None, reserved=()):
+    """Destination file name for a source raw, never silently overwriting unless asked.
+    index: the image's number in this export ({num}). reserved: paths (normcase) this
+    export has already written, which are never reused even when replacing files."""
     folder = opts.out_dir or os.path.dirname(src_path)
-    stem = os.path.splitext(os.path.basename(src_path))[0] + opts.suffix
+    stem = export_stem(src_path, opts, index, taken)
     ext = EXPORT_FORMATS[opts.fmt][1]
     path = os.path.join(folder, stem + ext)
     n = 1
-    while not opts.overwrite and os.path.exists(path):
+    while (not opts.overwrite and os.path.exists(path)) or os.path.normcase(path) in reserved:
         path = os.path.join(folder, f"{stem}_{n}{ext}")
         n += 1
     return path
@@ -4908,12 +6048,16 @@ def embedded_thumbnail(path, size=160):
         return None
 
 
-def make_thumbnail(path, edit, use_embedded=True, size=160):
-    """Thumbnail for the library (runs on the thumbnail thread)."""
+def make_thumbnail(path, edit, use_embedded=True, size=160, want_date=False):
+    """Thumbnail for the library (runs on the thumbnail thread); with want_date also
+    the capture time, for sorting by date."""
     arr = embedded_thumbnail(path, size) if use_embedded else None
     if arr is None:
         arr = developed_thumbnail(read_sensor(path), edit, size)
-    return {"path": path, "thumb": arr}
+    out = {"path": path, "thumb": arr}
+    if want_date:
+        out["taken"] = capture_time(path)
+    return out
 
 
 def developed_thumbnail(sensor, edit, size=160):
@@ -4922,10 +6066,12 @@ def developed_thumbnail(sensor, edit, size=160):
     k = max(1, min(sp.shape[0], sp.shape[1]) // size)
     dn = block_mean(sp, k).astype(np.float32) if k > 1 else sp
     e = resolve_edit(edit.copy(), sensor)
+    scale = dn.shape[1] / float(sensor["cfa"].shape[1])
     rgbe = normalise_rgbe(dn, black_for(sensor, e.black_mode), sensor["white"])
     rgbe = apply_orientation(rgbe, e.rot_k, e.flip)
-    lin = develop(rgbe, e, wb_from_temp_tint(e.temp, e.tint), output_matrix(e, "srgb"),
-                  dsp=sony_dsp_setup(sensor, e))
+    h, w = rgbe.shape[:2]
+    lin = develop_finished(rgbe, e, wb_from_temp_tint(e.temp, e.tint), output_matrix(e, "srgb"),
+                           dsp=sony_dsp_setup(sensor, e), scale=scale, place=(e.rot_k, e.flip, (0, 0, w, h)))
     img = encode_quantise(lin, "srgb", 8)
     h, w = img.shape[:2]
     rect = crop_to_pixels(effective_crop(e.crop, e.straighten, w, h), w, h)
@@ -4992,35 +6138,122 @@ def proof_export(lin, opts):
     return shown, clean, len(data), used
 
 
-def develop_preview(dn, sensor, edit, parallel=True):
-    """RGBE frame in DN -> developed 8-bit sRGB picture, before rotation and crop."""
+def develop_preview(dn, sensor, edit, parallel=True, linear=False):
+    """RGBE frame in DN -> developed 8-bit sRGB picture, before rotation and crop.
+    linear=True: the linear picture before the masks instead, for finish_preview
+    (the preview keeps it, so changing a mask does not develop the picture again)."""
     rgbe = normalise_rgbe(dn, black_for(sensor, edit.black_mode), sensor["white"])
     scale = dn.shape[1] / float(sensor["cfa"].shape[1])
     lin = develop_finished(rgbe, edit, wb_from_temp_tint(edit.temp, edit.tint), output_matrix(edit, "srgb"),
                            dsp=sony_dsp_setup(sensor, edit), scale=scale, parallel=parallel,
-                           scale12=dsp_input_scale(sensor, edit))
+                           scale12=dsp_input_scale(sensor, edit), masks=not linear)
+    if linear:
+        lin.flags.writeable = False
+        return lin
     return encode_quantise(lin, "srgb", 8)
 
 
-def compose_view(base8, edit, frame, cropping=False, clip=False):
+def finish_preview(lin, dn, sensor, edit, parallel=True):
+    """develop_preview(linear=True)'s picture with the masks, as 8-bit sRGB."""
+    if any(mask_active(m) for m in edit.masks):
+        dsp = sony_dsp_setup(sensor, edit)
+        lin = apply_masks(lin.copy(), edit.masks, dn.shape[1] / float(sensor["cfa"].shape[1]),
+                          dsp[0] if dsp is not None else None, None, parallel)
+    return encode_quantise(lin, "srgb", 8)
+
+
+MASK_OVERLAY = (255, 48, 48)          # where the selected mask reaches: tinted red, as in Lightroom
+
+
+def compose_view(base8, edit, frame, cropping=False, clip=False, mask=None):
     """Orientation, straighten, crop and overlays on a developed picture.
     frame = (width, height) of the oriented picture at full resolution.
+    mask: a mask whose reach is shown tinted red (half strength where it is full).
     Returns what the viewer needs: 'img' (the picture), 'view' (the picture with
     any overlay), its full-resolution size, and the crop that was applied."""
+    weights = mask_weights(mask, base8.shape[:2]) if mask is not None else None
     img = apply_orientation(base8, edit.rot_k, edit.flip)
     h, w = img.shape[:2]
     fw, fh = frame
     eff = effective_crop(edit.crop, edit.straighten, fw, fh)
     crop_size = (max(1, round((eff[2] - eff[0]) * fw)), max(1, round((eff[3] - eff[1]) * fh)))
     if cropping:                                   # whole frame, the crop is drawn on top by the viewer
-        img = rotate_crop(img, edit.straighten, (0, 0, w, h), order=1, edge="constant")
+        rect, edge = (0, 0, w, h), "constant"
         shown = (fw, fh)
     else:
-        img = rotate_crop(img, edit.straighten, crop_to_pixels(eff, w, h), order=1)
+        rect, edge = crop_to_pixels(eff, w, h), "nearest"
         shown = crop_size
-    img = np.ascontiguousarray(img)
-    return {"img": img, "view": clipping_overlay(img) if clip else img, "frame": shown,
+    img = np.ascontiguousarray(rotate_crop(img, edit.straighten, rect, order=1, edge=edge))
+    view = clipping_overlay(img) if clip else img
+    if weights is not None:
+        k = rotate_crop(apply_orientation(weights, edit.rot_k, edit.flip), edit.straighten, rect, order=1,
+                        edge="constant")
+        k = (np.clip(k, 0.0, 1.0) * np.float32(0.5))[..., None]
+        view = (view + k * (np.array(MASK_OVERLAY, np.float32) - view) + 0.5).astype(np.uint8)
+    return {"img": img, "view": view, "frame": shown,
             "crop_size": crop_size, "crop": eff, "cropping": cropping, "proof": None}
+
+
+class ViewMap:
+    """Where a point of the sensor frame (fractions s, t of the frame as the camera
+    recorded it, which is where masks live) shows in the picture as displayed
+    (fractions u, v), and back: orientation, straighten and crop, as compose_view
+    applies them. Lengths and angles carry over unchanged in pixels, so a mask's
+    shape can be worked out in sensor pixels (sensor_px / from_sensor_px)."""
+
+    def __init__(self, edit, sensor_size, cropping=False):
+        sw, sh = sensor_size
+        self.sw, self.sh = float(sw), float(sh)
+        self.long = max(self.sw, self.sh)
+        self.rot = int(edit.rot_k or 0) % 4
+        self.flip = bool(edit.flip)
+        fw, fh = oriented_size(int(sw), int(sh), self.rot)
+        self.fw, self.fh = float(fw), float(fh)
+        a = math.radians(float(edit.straighten))
+        self._c, self._s = math.cos(a), math.sin(a)
+        self.crop = (0.0, 0.0, 1.0, 1.0) if cropping else effective_crop(edit.crop, edit.straighten, fw, fh)
+
+    def _oriented(self, s, t):
+        if self.flip:
+            s = 1.0 - s
+        for _ in range(self.rot):
+            s, t = 1.0 - t, s
+        return s, t
+
+    def _unoriented(self, s, t):
+        for _ in range(self.rot):
+            s, t = t, 1.0 - s
+        if self.flip:
+            s = 1.0 - s
+        return s, t
+
+    def to_view(self, s, t):
+        fx, fy = self._oriented(s, t)
+        cy, cx = (self.fh - 1.0) / 2.0, (self.fw - 1.0) / 2.0
+        dy, dx = fy * self.fh - 0.5 - cy, fx * self.fw - 0.5 - cx     # (row, col) in the turned frame
+        r = self._c * dy + self._s * dx + cy                           # the straighten turn, undone
+        c = -self._s * dy + self._c * dx + cx
+        x0, y0, x1, y1 = self.crop
+        return ((c + 0.5) / self.fw - x0) / (x1 - x0), ((r + 0.5) / self.fh - y0) / (y1 - y0)
+
+    def to_sensor(self, u, v):
+        x0, y0, x1, y1 = self.crop
+        cy, cx = (self.fh - 1.0) / 2.0, (self.fw - 1.0) / 2.0
+        dy = (y0 + v * (y1 - y0)) * self.fh - 0.5 - cy
+        dx = (x0 + u * (x1 - x0)) * self.fw - 0.5 - cx
+        r = self._c * dy - self._s * dx + cy                           # as frame_point_to_source
+        c = self._s * dy + self._c * dx + cx
+        return self._unoriented((c + 0.5) / self.fw, (r + 0.5) / self.fh)
+
+    def sensor_px(self, s, t):
+        return s * self.sw, t * self.sh
+
+    def from_sensor_px(self, x, y):
+        return x / self.sw, y / self.sh
+
+    def view_scale(self, view_width):
+        """Displayed pixels per sensor pixel, when the picture is view_width pixels wide."""
+        return view_width / max(1e-9, (self.crop[2] - self.crop[0]) * self.fw)
 
 
 def proof_level(edit, frame, opts):
@@ -5042,6 +6275,36 @@ def proof_level(edit, frame, opts):
 PROOF_VIEWS = [("export", "The export"), ("difference", "What the compression changed (x8)")]
 
 
+def render_draft(job):
+    """The quick 25% picture shown while a slider moves, made on the draft thread alone:
+    it is small, and one thread leaves the window (which needs Python's lock to draw)
+    more room than several would. It never waits behind the strips of a full-size
+    render either. Brings back the 25% frame too, so the window can keep it."""
+    before = getattr(_ON_ONE_THREAD, "on", False)
+    _ON_ONE_THREAD.on = True
+    try:
+        dn = job["dn"]
+        if dn is None:
+            dn = sensor_rgbe_dn(job["sensor"], "quarter")
+        base = develop_preview(dn, job["sensor"], job["edit"], parallel=False)
+    finally:
+        _ON_ONE_THREAD.on = before
+    out = compose_view(base, job["edit"], job["frame"], **job["options"])
+    if job["proof_frame"] is not None:            # keep the zoom in export pixels while the draft shows
+        out["frame"] = job["proof_frame"]
+    out.update(gen=job["gen"], token=job["token"], level="quarter", final=job["final"], quarter=dn,
+               scope=scope_data(out["img"], job["scope"]))
+    return out
+
+
+def render_preview(renderer, job):
+    """The preview thread's job: the picture, and the scope's data for it."""
+    out = renderer.render(job)
+    if out is not None:
+        out["scope"] = scope_data(out["img"], job.get("scope"))
+    return out
+
+
 class PreviewRenderer:
     """Does the heavy preview work for the preview thread and remembers what is
     expensive to rebuild between jobs: the demosaiced frame of the open image
@@ -5056,6 +6319,7 @@ class PreviewRenderer:
         self._full_key = self._full = None
         self._frame_key = self._frame = None
         self._base_key = self._base = None
+        self._lin_key = self._lin = None
         self._proof_key = self._proof = None
 
     def _full_frame(self, sensor, token, e):
@@ -5063,8 +6327,8 @@ class PreviewRenderer:
         moving the chromatic aberration sliders only redoes the CA fix."""
         key = (token, e.demosaic, e.hot_pixels, e.ca_red, e.ca_blue)
         if key != self._full_key:
-            self._full = self._frame = self._base = self._proof = None      # free the old image first
-            self._full_key = self._frame_key = self._base_key = self._proof_key = None
+            self._full = self._frame = self._base = self._proof = self._lin = None   # free the old image first
+            self._full_key = self._frame_key = self._base_key = self._proof_key = self._lin_key = None
             if key[:3] != self._dem_key:
                 self._dem = None
                 self._dem = sensor_rgbe_dn(sensor, "full", e.demosaic, e.hot_pixels)
@@ -5081,8 +6345,8 @@ class PreviewRenderer:
         down; a 'half resolution' export is previewed with its own 2x2 binning."""
         key = (token, level, binning, e.demosaic, e.hot_pixels, e.ca_red, e.ca_blue)
         if key != self._frame_key:
-            self._frame = self._base = self._proof = None
-            self._base_key = self._proof_key = None
+            self._frame = self._base = self._proof = self._lin = None
+            self._base_key = self._proof_key = self._lin_key = None
             if binning:
                 self._frame = sensor_rgbe_dn(sensor, "half", hot_pixels=e.hot_pixels)
             else:
@@ -5093,7 +6357,8 @@ class PreviewRenderer:
     @staticmethod
     def _develop_key(e):
         return (e.black_mode, e.wb_preset, e.temp, e.tint, e.exposure, e.black_point, e.rolloff,
-                e.highlights, e.ir, e.render, e.sony_curve, e.chroma_nr, e.defringe)
+                e.highlights, e.ir, e.render, e.sony_curve, e.chroma_nr, e.defringe,
+                tuple(getattr(e, f) for f in BASIC_FIELDS))
 
     def render(self, job):
         sensor, e, level = job["sensor"], job["edit"], job["level"]
@@ -5101,9 +6366,20 @@ class PreviewRenderer:
         if opts is not None and opts.fmt != "dng" and not job["options"].get("cropping"):
             return self._render_proof(job)
         frame = self._frame_dn(sensor, job["token"], level, e)
-        base_key = (self._frame_key, self._develop_key(e))
+        lin_key = (self._frame_key, self._develop_key(e))
+        base_key = (lin_key, masks_key(e.masks))
         if base_key != self._base_key:
-            self._base = develop_preview(frame, sensor, e)
+            self._base = None
+            if any(mask_active(m) for m in e.masks):
+                # with masks, the picture before them is kept: a change to a mask only redoes the masks
+                if lin_key != self._lin_key:
+                    self._lin = None
+                    self._lin = develop_preview(frame, sensor, e, linear=True)
+                    self._lin_key = lin_key
+                self._base = finish_preview(self._lin, frame, sensor, e)
+            else:
+                self._lin = self._lin_key = None
+                self._base = develop_preview(frame, sensor, e)
             self._base_key = base_key
         out = compose_view(self._base, e, job["frame"], **job["options"])
         out.update(gen=job["gen"], token=job["token"], level=level)
@@ -5115,7 +6391,7 @@ class PreviewRenderer:
         level, ow, oh = proof_level(e, job["frame"], opts)
         frame = self._frame_dn(sensor, job["token"], level, e, binning=opts.resolution == "half")
         space = opts.effective_space()
-        key = (self._frame_key, self._develop_key(e), space)
+        key = (self._frame_key, self._develop_key(e), masks_key(e.masks), space)
         if key != self._proof_key:
             rgbe = normalise_rgbe(frame, black_for(sensor, e.black_mode), sensor["white"])
             oog = []
@@ -5151,7 +6427,10 @@ class PreviewRenderer:
             shown = np.clip(diff, 0, 255).astype(np.uint8)
         crop_size = (max(1, round((eff[2] - eff[0]) * fw)), max(1, round((eff[3] - eff[1]) * fh)))
         clip = job["options"].get("clip")
-        return {"img": shown, "view": clipping_overlay(shown, mask) if clip else shown,
+        compare = None
+        if job.get("compare"):                    # the compare slider's other side: the same pixels uncompressed
+            compare = clipping_overlay(clean, mask) if clip else clean
+        return {"img": shown, "view": clipping_overlay(shown, mask) if clip else shown, "compare": compare,
                 "frame": (ow, oh), "crop_size": crop_size, "crop": eff, "cropping": False,
                 "proof": {"bytes": nbytes, "quality": used, "size": (ow, oh), "level": level,
                           "fmt": opts.fmt, "space": space, "target_kb": opts.target_kb,
@@ -5165,11 +6444,14 @@ class PreviewRenderer:
 # v21: the picture fills the window edge to edge and clear glass panels float
 # over it. The glass is drawn here rather than by the system, so it looks the
 # same everywhere: each panel takes the part of the picture behind it, blurs it
-# a little, bends it near the rim the way the edge of a water drop bends light,
-# and lays a thin smoke tint over the middle that thins out toward the rim.
-# There is no border and no sheen. Every control moves on springs, which the
-# Appearance menu (click "F828 Converter") or the system's reduced-motion
-# setting turns off.
+# a little, bends it at a rounded rim the way thick glass bends light (red, green
+# and blue each by a slightly different amount, so edges fringe with colour),
+# lets the outer rim reflect what lies around it, and lays a thin smoke tint over
+# the middle that thins out toward the rim. There is no drawn border or sheen:
+# everything comes from the picture. Every control moves on springs: calm
+# (critically damped) by default, lively (jelly) or off from the Appearance menu
+# (the gear at the top right, Ctrl+, or "F828 Converter"); the system's reduced-motion
+# setting turns them off.
 
 APPEARANCE_DEFAULTS = {
     "accent": "#7394ff",      # buttons that are on, sliders, the primary button
@@ -5177,17 +6459,21 @@ APPEARANCE_DEFAULTS = {
     "bar_tint": 1,            # ... of the top bar groups and the filmstrip, %
     "card_shade": 8,          # shade of the cards inside the panels, %
     "blur": 3,                # how much the glass blurs what is behind it, px
-    "refraction": 55,         # how strongly the rim bends the picture, %
+    "refraction": 55,         # how strongly the rim bends the picture (and splits its colours), %
     "ambient": True,          # the picture's colours glow softly around it
     "filmstrip": True,        # thumbnails along the bottom while the library is hidden
-    "motion": True,           # spring animations
+    "motion": "calm",         # "calm" (eases in, never overshoots), "lively" (jelly springs) or "off"
     "native_frame": False,    # the standard Windows title bar instead of the built-in one
+    "corners": 75,            # corner radius, % of the design's (v21.0.12's) radii
+    "ratings": True,          # star ratings and pick / reject flags (shown, and the keys work)
+    "rate_clicks": True,      # ... and clicking the open image's stars or flag in the library sets them
 }
 ACCENT_CHOICES = ["#7394ff", "#4cc2ff", "#ffb454", "#d6d6dc"]
 APPEARANCE = dict(APPEARANCE_DEFAULTS)
 APPEARANCE_VERSION = [0]               # bumped whenever the appearance changes (glass caches key on it)
-TEXT = "#f4f4f6"
-MUTED = "#c6c6cc"
+TEXT = "#f4f4f6"                       # three text roles: primary,
+MUTED = "#c6c6cc"                      # secondary (idle quiet buttons, notes, summaries)
+FAINT = "#94949c"                      # and faint (placeholders, a switched-off section's title)
 SMOKE = (18, 18, 21)                   # colour of the glass tint
 FONT_FAMILIES = ["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "SF Pro Text", "Inter",
                  "Helvetica Neue", "Arial"]
@@ -5231,6 +6517,23 @@ def ui_font(px=13.0, weight=None, tabular=True, mono=False):
     return f
 
 
+def ratings_on():
+    return bool(APPEARANCE.get("ratings", True))
+
+
+def rad(r):
+    """A corner radius as the design draws it (the radii of v21.0.12), scaled by Appearance >
+    Corner radius: 75 % unless the person changes it. Round things (switch tracks, knobs,
+    pills) do not go through this."""
+    return r * APPEARANCE.get("corners", 75) / 100.0
+
+
+def apply_corners():
+    """Set the glass kinds' radii from the corner setting (call after it changes)."""
+    for spec in GLASS_KINDS.values():
+        spec["r"] = rad(spec["r0"])
+
+
 def rounded(rect, r):
     path = QPainterPath()
     r = max(0.0, min(float(r), rect.width() / 2.0, rect.height() / 2.0))
@@ -5260,7 +6563,7 @@ def dark_palette():
                    (role.ToolTipText, TEXT), (role.Text, TEXT), (role.Button, "#26262b"),
                    (role.ButtonText, TEXT), (role.BrightText, "#FFFFFF"),
                    (role.Highlight, APPEARANCE["accent"]), (role.HighlightedText, "#FFFFFF"),
-                   (role.Link, "#8fd3ff"), (role.PlaceholderText, "#a8a8b0")):
+                   (role.Link, "#8fd3ff"), (role.PlaceholderText, FAINT)):
         pal.setColor(r, QColor(col))
     for r in (role.Text, role.ButtonText, role.WindowText):
         pal.setColor(QPalette.ColorGroup.Disabled, r, QColor("#76767e"))
@@ -5288,10 +6591,28 @@ def _system_reduces_motion():
 _REDUCED_MOTION = [None]
 
 
+def motion_style(value=None):
+    """'calm', 'lively' or 'off' (older settings stored True / False)."""
+    v = APPEARANCE.get("motion", "calm") if value is None else value
+    if v is True or v == "true":
+        return "calm"
+    if v is False or v in ("false", "off", "0", 0, None):
+        return "off"
+    return "lively" if v == "lively" else "calm"
+
+
 def motion_on():
     if _REDUCED_MOTION[0] is None:
         _REDUCED_MOTION[0] = _system_reduces_motion()
-    return bool(APPEARANCE.get("motion", True)) and not _REDUCED_MOTION[0]
+    return motion_style() != "off" and not _REDUCED_MOTION[0]
+
+
+def motion_lively():
+    """Jelly extras (squash, wobble, stretch, overshoot) only with Motion set to Lively."""
+    return motion_on() and motion_style() == "lively"
+
+
+_CALM = [True]                     # mirrors motion_style() != "lively" for the springs' inner loop
 
 
 class Animator(QObject):
@@ -5349,17 +6670,22 @@ def animator():
 
 class Spring:
     """A damped spring (unit mass): x is pulled toward target with stiffness k and damping c."""
-    __slots__ = ("x", "v", "target", "k", "c", "eps")
+    __slots__ = ("x", "v", "target", "k", "c", "eps", "own")
 
     def __init__(self, x=0.0, k=400.0, c=26.0, eps=0.002):
         self.x = self.target = float(x)
         self.v = 0.0
         self.k, self.c, self.eps = float(k), float(c), float(eps)
+        self.own = False             # True: k and c are the person's own (calm motion leaves them)
 
     def step(self, dt):
         h = dt / 4.0
+        k, c = self.k, self.c
+        if _CALM[0] and not self.own:    # calm motion: quicker and critically damped, so it eases out
+            k *= 2.0                 # and comes to rest without overshooting
+            c = max(c, 2.0 * math.sqrt(k))
         for _ in range(4):
-            self.v += (-self.k * (self.x - self.target) - self.c * self.v) * h
+            self.v += (-k * (self.x - self.target) - c * self.v) * h
             self.x += self.v * h
 
     def settled(self):
@@ -5448,7 +6774,14 @@ def jello_scale(t):
 _SVG = {
     "sidebar_l": '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>',
     "sidebar_r": '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/>',
-    "quality": '<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor"/>',
+    "settings": '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 '
+                '0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0'
+                '-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44'
+                'a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 '
+                '0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 '
+                '0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>'
+                '<circle cx="12" cy="12" r="3"/>',
+    "quality": '<path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
     "move": '<path d="M12 3v18M3 12h18M12 3l-3 3M12 3l3 3M12 21l-3-3M12 21l3-3M3 12l3-3M3 12l3 3M21 12l-3-3M21 12l-3 3"/>',
     "crop": '<path d="M6 2v16h16M2 6h16v16"/>',
     "pick": '<path d="M16 4a2.8 2.8 0 0 1 4 4l-3 3-4-4zM13 7l-9 9v4h4l9-9"/>',
@@ -5472,6 +6805,25 @@ _SVG = {
     "close": '<path d="M6 6l12 12M18 6L6 18"/>',
     "folder": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     "image": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 16l5-5 4 4 3-3 6 6"/>',
+    # ratings and flags (v21.0.10)
+    "star": '<path d="M12 3.2l2.6 5.5 6 .8-4.4 4.1 1.1 5.9L12 16.6l-5.3 2.9 1.1-5.9L3.4 9.5l6-.8z"/>',
+    "star_f": '<path d="M12 3.2l2.6 5.5 6 .8-4.4 4.1 1.1 5.9L12 16.6l-5.3 2.9 1.1-5.9L3.4 9.5l6-.8z" '
+              'fill="currentColor"/>',
+    "flag": '<path d="M5.5 21V3.5"/><path d="M5.5 4h12l-2.6 4.5L17.5 13h-12"/>',
+    "flag_f": '<path d="M5.5 21V3.5"/><path d="M5.5 4h12l-2.6 4.5L17.5 13h-12z" fill="currentColor"/>',
+    "reject": '<circle cx="12" cy="12" r="8.5"/><path d="M6 6l12 12"/>',
+    "edited": '<path d="M4 7h9M17.5 7H20M4 17h2.5M11 17h9"/><circle cx="15.2" cy="7" r="2.2"/>'
+              '<circle cx="8.8" cy="17" r="2.2"/>',
+    "sort": '<path d="M7.5 20V4M4 7.5L7.5 4 11 7.5M16.5 4v16M13 16.5l3.5 3.5 3.5-3.5"/>',
+    # masks (v21.0.11)
+    "mask": '<circle cx="9.5" cy="12" r="6.5"/><circle cx="14.5" cy="12" r="6.5" stroke-dasharray="2 2.2"/>',
+    "brush": '<path d="M19 3.5a1.9 1.9 0 0 1 2.7 2.7l-7.6 8.4-3.3-3.3z"/>'
+             '<path d="M10 12.8c-2.4.1-3.9 1.7-3.9 3.8 0 1.4-.9 2.3-2.6 2.9 1.4.9 3 1.3 4.6 1.3 2.9 0 4.9-1.9 '
+             '4.9-4.5z"/>',
+    "linear": '<path d="M4 5h16M4 19h16"/><path d="M4 12h16" stroke-dasharray="2.2 2.4"/>'
+              '<circle cx="12" cy="12" r="2.2" fill="currentColor"/>',
+    "radial": '<ellipse cx="12" cy="12" rx="9" ry="7"/><ellipse cx="12" cy="12" rx="5" ry="3.6" '
+              'stroke-dasharray="2 2"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/>',
 }
 _SVG_SMALL = {      # 10 x 10 view box
     "chev_d": '<path d="M1.5 3.5L5 7l3.5-3.5"/>',
@@ -5538,100 +6890,343 @@ def draw_text(p, rect, flags, text, color, shadow=0.0, font=None):
 # ---------------------------------------------------------------------
 # Glass
 # ---------------------------------------------------------------------
+# Liquid glass: the picture behind is softened, bent at a rounded rim (with red,
+# green and blue bending by slightly different amounts, so edges in the picture
+# split into colour fringes there), and the outer rim reflects what lies just
+# outside the glass. Everything is taken from the picture, so it changes with it.
+#
 # r: corner radius; tint: alpha of the smoke tint (or the appearance key that
 # holds it, in %); fe: how far in from the rim the tint starts; band / depth: the
-# width of the bending rim and how far it pulls the picture in at 55 % refraction;
+# width of the rounded rim and how far it bends the picture at 55 % refraction;
 # shadow: (y offset, blur, spread, alpha) of the one soft shadow.
 
 GLASS_KINDS = {
-    "panel": dict(r=18.0, tint="panel_tint", fe=9.0, band=24.0, depth=12.0, shadow=(26.0, 50.0, -22.0, 0.5)),
-    "grp": dict(r=12.0, tint="bar_tint", fe=3.0, band=10.0, depth=5.0, shadow=(26.0, 50.0, -22.0, 0.5)),
-    "hud": dict(r=14.0, tint=0.44, fe=5.0, band=10.0, depth=5.0, shadow=(26.0, 50.0, -22.0, 0.5)),
-    "strip": dict(r=16.0, tint="bar_tint", fe=5.0, band=14.0, depth=7.0, shadow=(26.0, 50.0, -22.0, 0.5)),
-    # menus, sheets and toasts sit over text, so they blur at least this much (px)
-    "pop": dict(r=14.0, tint=0.76, fe=7.0, band=16.0, depth=8.0, shadow=(28.0, 56.0, -18.0, 0.6), blur=14.0),
-    "sheet": dict(r=20.0, tint=0.82, fe=10.0, band=24.0, depth=12.0, shadow=(40.0, 90.0, -20.0, 0.7),
+    "panel": dict(r0=20.0, r=20.0, tint="panel_tint", fe=9.0, band=44.0, depth=50.0, shadow=(26.0, 50.0, -22.0, 0.5)),
+    "grp": dict(r0=12.0, r=12.0, tint="bar_tint", fe=3.0, band=15.0, depth=17.0, shadow=(26.0, 50.0, -22.0, 0.5)),
+    "hud": dict(r0=14.0, r=14.0, tint=0.44, fe=5.0, band=24.0, depth=28.0, shadow=(26.0, 50.0, -22.0, 0.5)),
+    "strip": dict(r0=16.0, r=16.0, tint="bar_tint", fe=5.0, band=28.0, depth=32.0, shadow=(26.0, 50.0, -22.0, 0.5)),
+    # menus, sheets and toasts sit over text, so they blur at least this much (px); menus and sheets
+    # follow the panels' glass tint (Appearance), a little darker so their text reads over the panels
+    "pop": dict(r0=14.0, r=14.0, tint=("panel_tint", 0.36), fe=7.0, band=26.0, depth=30.0, shadow=(28.0, 56.0, -18.0, 0.6), blur=14.0),
+    "sheet": dict(r0=20.0, r=20.0, tint=("panel_tint", 0.44), fe=10.0, band=40.0, depth=44.0, shadow=(40.0, 90.0, -20.0, 0.7),
                   blur=20.0),
-    "toast": dict(r=14.0, tint=0.62, fe=5.0, band=10.0, depth=5.0, shadow=(20.0, 40.0, -16.0, 0.5), blur=10.0),
+    "toast": dict(r0=14.0, r=14.0, tint=0.62, fe=5.0, band=18.0, depth=20.0, shadow=(20.0, 40.0, -16.0, 0.5), blur=10.0),
 }
+apply_corners()
+GLASS_MARGIN = 10.0        # how much of the picture around the glass its rim can reflect (px)
+GLASS_RIM = 3.0            # width of the reflecting outer rim (px)
+GLASS_DISPERSION = 0.12    # blue bends this much more than green at the rim, red this much less
+GLASS_REFLECT = 0.8        # strength of the rim reflection
 
 
 def glass_tint(kind):
     t = GLASS_KINDS[kind]["tint"]
+    extra = 0.0
+    if isinstance(t, tuple):                    # (appearance key, added on top)
+        t, extra = t
     if isinstance(t, str):
-        return max(0.0, min(0.95, float(APPEARANCE.get(t, 0)) / 100.0))
+        return max(0.0, min(0.95, float(APPEARANCE.get(t, 0)) / 100.0 + extra))
     return float(t)
 
 
-@functools.lru_cache(maxsize=64)
-def _lens_indices(w, h, r, band, depth10):
-    """Pixel moves that make the rim of a w x h rounded rectangle (device pixels)
-    bend the picture: each pixel within `band` of the edge shows the picture from
-    up to depth10 / 10 pixels further in, most at the very rim."""
-    depth = depth10 / 10.0
-    band = int(min(band, w // 2, h // 2))
-    if band < 2 or depth < 0.5 or w < 4 or h < 4:
-        return None
-    r = float(min(r, w / 2.0, h / 2.0))
-    rows = np.concatenate([np.arange(band), np.arange(h - band, h)])
-    y1, x1 = np.meshgrid(rows, np.arange(w), indexing="ij")
-    cols = np.concatenate([np.arange(band), np.arange(w - band, w)])
-    y2, x2 = np.meshgrid(np.arange(band, h - band), cols, indexing="ij")
-    X = np.concatenate([x1.ravel(), x2.ravel()]).astype(np.float32)
-    Y = np.concatenate([y1.ravel(), y2.ravel()]).astype(np.float32)
-    px, py = X + 0.5 - w / 2.0, Y + 0.5 - h / 2.0
-    qx, qy = np.abs(px) - (w / 2.0 - r), np.abs(py) - (h / 2.0 - r)
+@functools.lru_cache(maxsize=1)
+def _bevel_curve(n=1025):
+    """How far sideways (0..1 of the most) a ray looking straight down is bent by a
+    glass rim whose cross-section is a superellipse (power 3: between a quarter
+    circle and a squircle), from u = 0 (the very rim) to 1 (where the flat top
+    starts); refractive index 1.5."""
+    u = np.linspace(0.0, 1.0, n)
+    hgt = np.clip(1.0 - (1.0 - u) ** 3, 0.0, 1.0) ** (1.0 / 3.0)
+    slope = np.gradient(hgt, u)
+    ti = np.arctan(slope)
+    tt = np.arcsin(np.sin(ti) / 1.5)
+    d = (0.3 + hgt) * np.tan(ti - tt)
+    d[~np.isfinite(d)] = 0.0
+    return (d / d.max()).astype(np.float32)
+
+
+def _rrect_normal(px, py, hw, hh, r):
+    """Outward normal of the rounded rectangle (half sizes hw, hh, radius r) nearest
+    to each point (px, py measured from its centre)."""
+    qx, qy = np.abs(px) - (hw - r), np.abs(py) - (hh - r)
     ox, oy = np.maximum(qx, 0.0), np.maximum(qy, 0.0)
     out = np.hypot(ox, oy)
-    e = -(out + np.minimum(np.maximum(qx, qy), 0.0) - r)      # distance in from the rim
-    keep = (e >= 0.0) & (e < band)
     corner = (qx > 0) & (qy > 0)
     inv = 1.0 / np.maximum(out, 1e-6)
     nx = np.where(corner, ox * inv, (qx >= qy).astype(np.float32)) * np.sign(px)
     ny = np.where(corner, oy * inv, (qy > qx).astype(np.float32)) * np.sign(py)
-    t = depth * (1.0 - e / band) ** 2
-    sx = np.clip(np.rint(X - nx * t), 0, w - 1).astype(np.int64)
-    sy = np.clip(np.rint(Y - ny * t), 0, h - 1).astype(np.int64)
-    dst = (Y.astype(np.int64) * w + X.astype(np.int64))[keep]
-    src = (sy * w + sx)[keep]
-    return dst, src
+    return nx, ny, qx, qy, out
+
+
+@functools.lru_cache(maxsize=64)
+def _glass_maps(w, h, r, band, depth10, m, sw, sh, rim10):
+    """How to bend glass w x h (device pixels, corner radius r) that sits in the
+    middle of a buffer padded by m on every side, once that buffer has been shrunk
+    to sw x sh for blurring. Within `band` of the rim each shrunk pixel shows the
+    picture from up to depth10 / 10 device pixels further in, red, green and blue
+    each a little differently. The outer rim10 / 10 pixels of the full-size glass
+    also reflect what lies just outside. Returns index arrays, or None."""
+    band = int(min(band, w // 2, h // 2))
+    if band < 2 or w < 4 or h < 4:
+        return None
+    W, H = w + 2 * m, h + 2 * m
+    fx, fy = sw / float(W), sh / float(H)
+    r = float(min(r, w / 2.0, h / 2.0))
+    depth = depth10 / 10.0
+    rimw = max(1.0, rim10 / 10.0)
+    beyond = 1.5 / min(fx, fy)             # shrunk pixels just outside the rim are bent too (the rim stays clean when enlarged)
+    xs = ((np.arange(sw) + 0.5) / fx - m).astype(np.float32)     # centres of the shrunk pixels, in device
+    ys = ((np.arange(sh) + 0.5) / fy - m).astype(np.float32)     # pixels from the glass's top left corner
+    cols_in = (xs > -beyond) & (xs < w + beyond)
+    rows_in = (ys > -beyond) & (ys < h + beyond)
+    cols_near = cols_in & ((xs < band) | (xs > w - band))
+    rows_near = rows_in & ((ys < band) | (ys > h - band))
+    j1, i1 = np.meshgrid(np.nonzero(rows_near)[0], np.nonzero(cols_in)[0], indexing="ij")
+    j2, i2 = np.meshgrid(np.nonzero(rows_in & ~rows_near)[0], np.nonzero(cols_near)[0], indexing="ij")
+    I = np.concatenate([i1.ravel(), i2.ravel()])
+    J = np.concatenate([j1.ravel(), j2.ravel()])
+    X, Y = xs[I], ys[J]
+    px, py = X - w / 2.0, Y - h / 2.0
+    nx, ny, qx, qy, out = _rrect_normal(px, py, w / 2.0, h / 2.0, r)
+    e = -(out + np.minimum(np.maximum(qx, qy), 0.0) - r)      # distance in from the rim
+    keep = (e > -beyond) & (e < band)
+    I, J, X, Y, px, py, nx, ny, e = (a[keep] for a in (I, J, X, Y, px, py, nx, ny, e))
+    e = np.maximum(e, 0.0)
+    u = e / float(band)
+    # deeper in, turn the normals as if the corners were rounder, so the bend has no seams
+    sx_, sy_ = _rrect_normal(px, py, w / 2.0, h / 2.0, max(r, float(band)))[:2]
+    nx, ny = nx * (1.0 - u) + sx_ * u, ny * (1.0 - u) + sy_ * u
+    inv = 1.0 / np.maximum(np.hypot(nx, ny), 1e-6)
+    nx, ny = nx * inv, ny * inv
+    curve = _bevel_curve()
+    D = depth * np.interp(u, np.linspace(0.0, 1.0, len(curve)), curve).astype(np.float32)
+    here = J.astype(np.int64) * sw + I
+    moved = D * min(fx, fy) > 0.02                           # (shrunk pixels)
+    split = D * (GLASS_DISPERSION * min(fx, fy)) > 0.08       # where red and blue part from green
+
+    def taps(k, sel):
+        """Four neighbours and their weights (out of 256) for bilinear sampling."""
+        sx = np.clip(X[sel] - nx[sel] * D[sel] * k, 0.0, w - 0.001)
+        sy = np.clip(Y[sel] - ny[sel] * D[sel] * k, 0.0, h - 0.001)
+        fxs = np.clip((sx + m) * fx - 0.5, 0.0, sw - 1.001)
+        fys = np.clip((sy + m) * fy - 0.5, 0.0, sh - 1.001)
+        i0, j0 = fxs.astype(np.int64), fys.astype(np.int64)
+        ax, ay = fxs - i0, fys - j0
+        i1, j1 = np.minimum(i0 + 1, sw - 1), np.minimum(j0 + 1, sh - 1)
+        idx = np.stack([j0 * sw + i0, j0 * sw + i1, j1 * sw + i0, j1 * sw + i1], 1)
+        wt = np.rint(np.stack([(1 - ax) * (1 - ay), ax * (1 - ay), (1 - ax) * ay], 1) * 256).astype(np.int64)
+        wt = np.concatenate([wt, 256 - wt.sum(1, keepdims=True)], 1)
+        return idx, np.clip(wt, 0, 256).astype(np.uint32)
+
+    t_g = taps(1.0, moved)
+    t_r = taps(1.0 - GLASS_DISPERSION, split)
+    t_b = taps(1.0 + GLASS_DISPERSION, split)
+    # the outer rim (full size) reflects the picture just outside, brightest where
+    # it faces the light (top left) and, more faintly, the opposite corner
+    rb = int(math.ceil(rimw)) + 1
+    rows = np.concatenate([np.arange(rb), np.arange(h - rb, h)])
+    y1, x1 = np.meshgrid(rows, np.arange(w), indexing="ij")
+    cols = np.concatenate([np.arange(rb), np.arange(w - rb, w)])
+    y2, x2 = np.meshgrid(np.arange(rb, h - rb), cols, indexing="ij")
+    Xr = np.concatenate([x1.ravel(), x2.ravel()])
+    Yr = np.concatenate([y1.ravel(), y2.ravel()])
+    px, py = Xr + 0.5 - w / 2.0, Yr + 0.5 - h / 2.0
+    nx, ny, qx, qy, out = _rrect_normal(px, py, w / 2.0, h / 2.0, r)
+    e = -(out + np.minimum(np.maximum(qx, qy), 0.0) - r)
+    keep = (e > -1.0) & (e < rimw)
+    Xr, Yr, nx, ny, e = (a[keep] for a in (Xr, Yr, nx, ny, e))
+    e = np.maximum(e, 0.0)
+    reach = e * 3.0 + 1.0 + 0.4 * m
+    ri = np.clip(((Xr + 0.5 + nx * reach + m) * fx).astype(np.int64), 0, sw - 1)
+    rj = np.clip(((Yr + 0.5 + ny * reach + m) * fy).astype(np.int64), 0, sh - 1)
+    facing = nx * -0.62 + ny * -0.78
+    light = 0.15 + 0.85 * np.maximum(facing, 0.0) ** 3 + 0.55 * np.maximum(-facing, 0.0) ** 3
+    weight = np.rint(light * np.clip(1.0 - e / rimw, 0.0, 1.0) ** 1.5 * GLASS_REFLECT * 256).astype(np.uint16)
+    rim = Yr.astype(np.int64) * w + Xr                       # (in the finished w x h glass)
+    return here[moved], t_g, here[split], t_r, t_b, rim, rj * sw + ri, weight
+
+
+def _bilinear(pixels, taps):
+    """Premultiplied ARGB pixels sampled between pixels (two 8 bit channels at a time)."""
+    idx, wt = taps
+    p = pixels[idx]
+    rb = ((p & np.uint32(0x00FF00FF)) * wt).sum(1, dtype=np.uint32)
+    ag = (((p >> np.uint32(8)) & np.uint32(0x00FF00FF)) * wt).sum(1, dtype=np.uint32)
+    return ((rb >> np.uint32(8)) & np.uint32(0x00FF00FF)) | (ag & np.uint32(0xFF00FF00))
+
+
+def _bend(pixels, here, t_g, split, t_r, t_b):
+    """Bend the shrunk glass in place: pixels at `here` take the picture from t_g;
+    at `split`, red and blue come from t_r and t_b instead."""
+    if HAVE_NUMBA and _GLASS_FAST[0]:
+        _nb_glass_bend(pixels, here, t_g[0], t_g[1], split, t_r[0], t_r[1], t_b[0], t_b[1])
+        return
+    red, blue = _bilinear(pixels, t_r), _bilinear(pixels, t_b)      # read everything before writing
+    pixels[here] = _bilinear(pixels, t_g)
+    pixels[split] = ((red & np.uint32(0xFFFF0000)) | (pixels[split] & np.uint32(0x0000FF00))
+                     | (blue & np.uint32(0x000000FF)))
+
+
+def _screen_rim(pixels, rim, refl, weight):
+    """Screen refl (scaled by weight / 256) over the pixels at rim, in place."""
+    if HAVE_NUMBA and _GLASS_FAST[0]:
+        _nb_glass_rim(pixels, rim, refl, weight)
+        return
+    base = pixels[rim].view(np.uint8).reshape(-1, 4).astype(np.uint16)          # B, G, R, A
+    f = (refl.view(np.uint8).reshape(-1, 4).astype(np.uint16) * weight[:, None]) >> 8
+    o = base + f - (base * f + 127) // 255
+    o[:, 3] = base[:, 3]
+    np.minimum(o, base[:, 3:4], out=o)                                            # stay premultiplied
+    pixels[rim] = o.astype(np.uint8).view(np.uint32).ravel()
+
+
+# The same two steps compiled (used once _warm_up_glass has compiled them; until then,
+# or without Numba, the numpy steps above run, with identical results).
+_GLASS_FAST = [False]
+
+
+@_kernel
+def _nb_glass_sample(pixels, idx, wt, n):
+    rb = 0
+    ag = 0
+    for k in range(4):
+        p = np.int64(pixels[idx[n, k]])
+        wk = np.int64(wt[n, k])
+        rb += (p & 0x00FF00FF) * wk
+        ag += ((p >> 8) & 0x00FF00FF) * wk
+    return ((rb >> 8) & 0x00FF00FF) | (ag & 0xFF00FF00)
+
+
+@_kernel
+def _nb_glass_bend(pixels, here, g_idx, g_wt, split, r_idx, r_wt, b_idx, b_wt):
+    ns = split.shape[0]
+    red = np.empty(ns, np.int64)
+    blue = np.empty(ns, np.int64)
+    for n in range(ns):
+        red[n] = _nb_glass_sample(pixels, r_idx, r_wt, n)
+        blue[n] = _nb_glass_sample(pixels, b_idx, b_wt, n)
+    green = np.empty(here.shape[0], np.int64)
+    for n in range(here.shape[0]):
+        green[n] = _nb_glass_sample(pixels, g_idx, g_wt, n)
+    for n in range(here.shape[0]):
+        pixels[here[n]] = green[n]
+    for n in range(ns):
+        pixels[split[n]] = (red[n] & 0xFFFF0000) | (np.int64(pixels[split[n]]) & 0x0000FF00) | (blue[n] & 0x000000FF)
+
+
+@_kernel
+def _nb_glass_rim(pixels, rim, refl, weight):
+    for n in range(rim.shape[0]):
+        base = np.int64(pixels[rim[n]])
+        src = np.int64(refl[n])
+        wgt = np.int64(weight[n])
+        a = (base >> 24) & 255
+        res = base & 0xFF000000
+        for sh in (0, 8, 16):
+            b = (base >> sh) & 255
+            f = (((src >> sh) & 255) * wgt) >> 8
+            o = b + f - (b * f + 127) // 255
+            if o > a:
+                o = a
+            res |= o << sh
+        pixels[rim[n]] = res
+
+
+def _warm_up_glass():
+    """Compile the glass kernels with exactly the argument types make_glass passes, then
+    let make_glass use them (so painting never waits for a compile)."""
+    if not HAVE_NUMBA:
+        return
+    premul = QImage.Format.Format_ARGB32_Premultiplied
+    small = QImage(32, 22, premul)
+    small.fill(0xFF808080)
+    pixels = _pixels(small)
+    here, t_g, split, t_r, t_b, rim, s_rim, weight = _glass_maps(24, 14, 4, 6, 50, 4, 32, 22, 30)
+    _nb_glass_bend(pixels, here, t_g[0], t_g[1], split, t_r[0], t_r[1], t_b[0], t_b[1])
+    _nb_glass_rim(pixels, rim, pixels[s_rim], weight)
+    _GLASS_FAST[0] = True
+
+
+def _pixels(img):
+    """The pixels of img (ARGB32 premultiplied, which we own) as a writable uint32 array."""
+    return np.frombuffer(img.bits(), np.uint32, img.height() * img.bytesPerLine() // 4)
+
+
+def _padded_copy(source, rect):
+    """source.copy(rect) as ARGB32 premultiplied, with any part outside the source
+    filled by repeating its edge pixels (so blurring does not pull in black)."""
+    img = source.copy(rect)
+    if img.format() != QImage.Format.Format_ARGB32_Premultiplied:
+        img = img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+    inside = rect.intersected(source.rect())
+    if inside == rect or inside.isEmpty():
+        return img
+    a = _pixels(img).reshape(rect.height(), -1)
+    x0, y0 = inside.x() - rect.x(), inside.y() - rect.y()
+    x1, y1 = x0 + inside.width(), y0 + inside.height()
+    if y0 > 0:
+        a[:y0, x0:x1] = a[y0, x0:x1]
+    if y1 < rect.height():
+        a[y1:, x0:x1] = a[y1 - 1, x0:x1]
+    if x0 > 0:
+        a[:, :x0] = a[:, x0:x0 + 1]
+    if x1 < rect.width():
+        a[:, x1:] = a[:, x1 - 1:x1]
+    return img
 
 
 def make_glass(source, rect_dev, kind, dpr):
     """The glass fill for a rounded rectangle: the part of `source` (a QImage)
-    under rect_dev (device pixels), blurred and bent at the rim. Returns a
-    QImage with the device pixel ratio set, or None."""
+    under rect_dev (device pixels), softened, bent and split into colours at the
+    rim, with the rim reflecting what is around it. Returns a QImage with the
+    device pixel ratio set, or None."""
     w, h = int(rect_dev.width()), int(rect_dev.height())
     if w < 2 or h < 2 or source is None or source.isNull():
         return None
-    img = source.copy(rect_dev).convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
     spec = GLASS_KINDS[kind]
-    blur = max(float(APPEARANCE.get("blur", 3)), spec.get("blur", 0.0)) * dpr
+    premul = QImage.Format.Format_ARGB32_Premultiplied
     ignore, smooth = Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
-    if 1.0 <= blur <= 8.0:
-        sw, sh = max(1, int(round(w / blur))), max(1, int(round(h / blur)))
-        img = img.scaled(sw, sh, ignore, smooth).scaled(w, h, ignore, smooth)
-    elif blur > 8.0:                     # strong blur: shrink, soften the small copy, grow back
+    m = int(round(GLASS_MARGIN * dpr))
+    W, H = w + 2 * m, h + 2 * m
+    img = _padded_copy(source, rect_dev.adjusted(-m, -m, m, m))
+    # blur by shrinking (the bend is worked out on the shrunk copy, then the glass part is enlarged)
+    blur = max(float(APPEARANCE.get("blur", 3)), spec.get("blur", 0.0)) * dpr
+    if blur < 1.0:
+        small = img
+    elif blur <= 8.0:
+        small = img.scaled(max(1, int(round(W / blur))), max(1, int(round(H / blur))), ignore, smooth)
+    else:                                # strong blur: shrink, then soften the small copy
         f = blur / 3.0
-        sw, sh = max(2, int(round(w / f))), max(2, int(round(h / f)))
-        small = img.scaled(sw, sh, ignore, smooth).convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
-        bpl = small.bytesPerLine()
+        small = img.scaled(max(2, int(round(W / f))), max(2, int(round(H / f))), ignore, smooth)
+        small = small.convertToFormat(premul)
+        sw, sh, bpl = small.width(), small.height(), small.bytesPerLine()
         a = np.frombuffer(small.constBits(), np.uint8, sh * bpl).reshape(sh, bpl)[:, :sw * 4]
         a = gaussian_filter(a.reshape(sh, sw, 4).astype(np.float32), sigma=(1.3, 1.3, 0), mode="nearest")
         a = np.ascontiguousarray(np.clip(a + 0.5, 0, 255).astype(np.uint8))
-        small = QImage(a.data, sw, sh, 4 * sw, QImage.Format.Format_ARGB32_Premultiplied).copy()
-        img = small.scaled(w, h, ignore, smooth)
+        small = QImage(a.data, sw, sh, 4 * sw, premul).copy()
+    if small.format() != premul:
+        small = small.convertToFormat(premul)
+    sw, sh = small.width(), small.height()
     refr = float(APPEARANCE.get("refraction", 55)) / 55.0
-    lens = _lens_indices(w, h, int(round(spec["r"] * dpr)), int(round(spec["band"] * dpr)),
-                         int(round(spec["depth"] * refr * dpr * 10)))
-    if lens is not None:
-        dst, src = lens
-        pixels = np.frombuffer(img.constBits(), np.uint32, w * h).copy()
-        bent = pixels.copy()
-        bent[dst] = pixels[src]
-        img = QImage(bent.data, w, h, 4 * w, QImage.Format.Format_ARGB32_Premultiplied).copy()
-    img.setDevicePixelRatio(dpr)
-    return img
+    maps = _glass_maps(w, h, int(round(spec["r"] * dpr)), int(round(spec["band"] * dpr)),
+                       int(round(spec["depth"] * refr * dpr * 10)), m, sw, sh, int(round(GLASS_RIM * dpr * 10)))
+    refl = None
+    if maps is not None:
+        here, t_g, split, t_r, t_b, rim, s_rim, weight = maps
+        pixels = _pixels(small)
+        refl = pixels[s_rim]                         # the reflection is read before the bend
+        _bend(pixels, here, t_g, split, t_r, t_b)
+    out = QImage(w, h, premul)
+    p = QPainter(out)
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    fx, fy = sw / float(W), sh / float(H)
+    p.drawImage(QRectF(0.0, 0.0, w, h), small, QRectF(m * fx, m * fy, w * fx, h * fy))
+    p.end()
+    if refl is not None and len(rim):                # screen the reflection over the outer rim
+        _screen_rim(_pixels(out), rim, refl, weight)
+    out.setDevicePixelRatio(dpr)
+    return out
 
 
 def paint_tint(p, rect, r, alpha, fe, color=SMOKE):
@@ -5662,6 +7257,19 @@ def _tint_image(w, h, dpr, r, fe, alpha1000):
     return img
 
 
+@functools.lru_cache(maxsize=48)
+def _shape_mask(w, h, dpr, r, rw, rh):
+    """An opaque rounded rectangle rw x rh (logical) on a clear w x h image (device pixels)."""
+    img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(dpr)
+    img.fill(Qt.GlobalColor.transparent)
+    q = QPainter(img)
+    q.setRenderHint(QPainter.RenderHint.Antialiasing)
+    q.fillPath(rounded(QRectF(0.0, 0.0, rw, rh), r), QColor(0, 0, 0, 255))
+    q.end()
+    return img
+
+
 @functools.lru_cache(maxsize=96)
 def _shadow_image(w, h, r, blur, spread, alpha100):
     """A blurred rounded-rectangle shadow (quarter resolution), padded by `blur`."""
@@ -5685,12 +7293,129 @@ def _shadow_image(w, h, r, blur, spread, alpha100):
     return res
 
 
+@functools.lru_cache(maxsize=64)
+def _shadow_cutout(w, h, r, blur, spread, dy, alpha100, dpr100):
+    """The shadow of a w x h rounded rectangle at device resolution, with the
+    rectangle itself cut out. It covers the rectangle grown by `blur` and moved
+    down by `dy`, like the target in paint_shadow."""
+    dpr = dpr100 / 100.0
+    s = 0.25
+    W, H = w + 2 * blur, h + 2 * blur
+    wq, hq = max(2, int(math.ceil(W * s))), max(2, int(math.ceil(H * s)))
+    small = QImage(wq, hq, QImage.Format.Format_ARGB32_Premultiplied)
+    small.fill(Qt.GlobalColor.transparent)
+    q = QPainter(small)
+    q.setRenderHint(QPainter.RenderHint.Antialiasing)
+    q.scale(s, s)
+    body = QRectF(blur - spread, blur - spread, w + 2 * spread, h + 2 * spread)
+    if body.width() > 1 and body.height() > 1:
+        q.fillPath(rounded(body, max(0.0, r + spread)), QColor(0, 0, 0, 255))
+    q.end()
+    a = np.frombuffer(small.constBits(), np.uint8, wq * hq * 4).reshape(hq, wq, 4)[:, :, 3].astype(np.float32)
+    a = gaussian_filter(a, sigma=max(0.5, blur * s / 2.0)) * (alpha100 / 100.0)
+    out = np.zeros((hq, wq, 4), np.uint8)
+    out[:, :, 3] = np.clip(a, 0, 255).astype(np.uint8)          # black, premultiplied: only alpha
+    small = QImage(out.data, wq, hq, 4 * wq, QImage.Format.Format_ARGB32_Premultiplied).copy()
+    dw, dh = max(1, int(round(W * dpr))), max(1, int(round(H * dpr)))
+    img = QImage(dw, dh, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    q = QPainter(img)
+    q.setRenderHint(QPainter.RenderHint.Antialiasing)
+    q.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    q.scale(dw / float(W), dh / float(H))
+    q.drawImage(QRectF(0.0, 0.0, wq / s, hq / s), small)
+    q.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+    q.fillPath(rounded(QRectF(blur, blur - dy, w, h).adjusted(0.5, 0.5, -0.5, -0.5), r), QColor(0, 0, 0, 255))
+    q.end()
+    return img
+
+
+def _shadow_reach(r, shadow):
+    """How far from a corner the corner still changes the shadow (logical px)."""
+    dy, blur, spread, _alpha = shadow
+    return int(math.ceil(max(r, r + spread, 0.0) + 1.5 * blur + abs(dy) + 2.0))
+
+
+def shadow_area(rect, shadow):
+    """The whole-pixel rectangle a paint_shadow() call can touch."""
+    dy, blur, _spread, _alpha = shadow
+    return QRectF(rect).adjusted(-blur - 2.0, -blur + min(0.0, dy) - 2.0, blur + 2.0,
+                                 blur + max(0.0, dy) + 2.0).toAlignedRect()
+
+
 def paint_shadow(p, rect, r, shadow, exclude=True):
-    """One soft drop shadow under rect, like CSS box-shadow: 0 dy blur spread."""
+    """One soft drop shadow under rect, like CSS box-shadow: 0 dy blur spread.
+    The shadow is cut out where rect is. It is drawn from a cached picture at
+    device resolution: whole for small rectangles, and for large ones as a frame
+    of pieces around the shape (the middle of each side stretched), so a new
+    size costs nothing and the empty inside is never touched."""
     dy, blur, spread, alpha = shadow
     w, h = int(round(rect.width())), int(round(rect.height()))
-    if w < 2 or h < 2 or alpha <= 0:
+    if w < 2 or h < 2 or alpha <= 0 or w + 2 * spread <= 1 or h + 2 * spread <= 1:
+        return                                          # (a negative spread can swallow a small shape whole)
+    t = p.worldTransform()
+    if not exclude or not t.isAffine() or t.m11() != 1.0 or t.m22() != 1.0 or t.m12() != 0.0 or t.m21() != 0.0:
+        _paint_shadow_scaled(p, rect, r, shadow, exclude)
         return
+    try:
+        dpr = max(1.0, float(p.device().devicePixelRatio()))
+    except Exception:
+        dpr = 1.0
+    key = (int(r), int(blur), int(spread), int(round(dy)), int(round(alpha * 100)), int(round(dpr * 100)))
+    x, y = rect.x() + t.dx(), rect.y() + t.dy()
+    X0, X3 = int(round((x - blur) * dpr)), int(round((x + rect.width() + blur) * dpr))
+    Y0, Y3 = int(round((y - blur + dy) * dpr)), int(round((y + rect.height() + blur + dy) * dpr))
+    c = _shadow_reach(r, shadow)
+    pieces = []
+    if w > 2 * c + 8 and h > 2 * c + 8 and blur - dy >= 2:
+        ref = 2 * c + 4
+        img = _shadow_cutout(ref, ref, *key)
+        SW, SH = img.width(), img.height()
+
+        def sx(v):
+            return int(round(v * dpr))
+
+        bx0, bx1 = blur, blur + ref                     # where the shape is in the picture (logical)
+        by0, by1 = blur - dy, blur - dy + ref
+
+        def col(v0, v1):                                # source span -> (dest start, dest end, src start, src end)
+            a, b = sx(v0), sx(v1)
+            da = X0 + a if v0 <= bx0 + c else X3 - (SW - a)
+            db = X0 + b if v1 <= bx0 + c else X3 - (SW - b)
+            return da, db, a, b
+
+        def row(v0, v1):
+            a, b = sx(v0), sx(v1)
+            da = Y0 + a if v0 <= by0 + c else Y3 - (SH - a)
+            db = Y0 + b if v1 <= by0 + c else Y3 - (SH - b)
+            return da, db, a, b
+
+        e = max(float(r), 1.0)                          # (plus the rim pixel the cut-out leaves half covered)
+        cols = (col(0, bx0 + c), col(bx0 + c, bx1 - c), col(bx1 - c, ref + 2 * blur))
+        for rr in (row(0, by0 + e), row(by1 - e, ref + 2 * blur)):           # above and below the shape
+            for cc in cols:
+                pieces.append((cc[0], rr[0], cc[1], rr[1], cc[2], rr[2], cc[3], rr[3]))
+        for cc in (col(0, bx0 + 1), col(bx1 - 1, ref + 2 * blur)):          # left and right of it
+            for rr in (row(by0 + e, by0 + c), row(by0 + c, by1 - c), row(by1 - c, by1 - e)):
+                pieces.append((cc[0], rr[0], cc[1], rr[1], cc[2], rr[2], cc[3], rr[3]))
+    if not pieces:
+        img = _shadow_cutout(w, h, *key)
+        pieces.append((X0, Y0, X0 + img.width(), Y0 + img.height(), 0, 0, img.width(), img.height()))
+    p.save()
+    p.setWorldTransform(QTransform())
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+    for dx0, dy0, dx1, dy1, sx0, sy0, sx1, sy1 in pieces:
+        if dx1 > dx0 and dy1 > dy0 and sx1 > sx0 and sy1 > sy0:
+            p.drawImage(QRectF(dx0 / dpr, dy0 / dpr, (dx1 - dx0) / dpr, (dy1 - dy0) / dpr), img,
+                        QRectF(sx0, sy0, sx1 - sx0, sy1 - sy0))
+    p.restore()
+
+
+def _paint_shadow_scaled(p, rect, r, shadow, exclude=True):
+    """paint_shadow for a painter that is scaled or rotated (or with nothing cut out)."""
+    dy, blur, spread, alpha = shadow
+    w, h = int(round(rect.width())), int(round(rect.height()))
     img = _shadow_image(w, h, int(r), int(blur), int(spread), int(round(alpha * 100)))
     target = QRectF(rect.x() - blur, rect.y() - blur + dy, w + 2 * blur, h + 2 * blur)
     p.save()
@@ -5761,18 +7486,19 @@ class GlassMixin:
                    round(alpha, 4))
             if getattr(self, "_glass_key", None) != key:
                 img = make_glass(host.scene(), dev, kind, dpr)
-                if img is not None:              # the tint is baked in: one fill per paint
+                if img is not None:              # the tint and the rounded shape are baked in: one plain copy per paint
                     q = QPainter(img)
                     q.drawImage(0, 0, _tint_image(img.width(), img.height(), dpr, spec["r"], spec["fe"],
                                                   int(round(alpha * 1000))))
+                    q.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+                    q.drawImage(0, 0, _shape_mask(img.width(), img.height(), dpr, spec["r"],
+                                                  rect.width(), rect.height()))
                     q.end()
                 self._glass_img = img
                 self._glass_key = key
             img = self._glass_img
         if img is not None:
-            brush = QBrush(img)
-            brush.setTransform(QTransform.fromTranslate(rect.x(), rect.y()))
-            p.fillPath(path, brush)
+            p.drawImage(rect.topLeft(), img)
         else:
             p.fillPath(path, rgba(30, 30, 34, 0.9))
             paint_tint(p, rect, spec["r"], alpha, spec["fe"])
@@ -5801,23 +7527,36 @@ class GlassPanel(GlassMixin, QFrame):
 # Small reusable widgets
 # ---------------------------------------------------------------------
 
+_KEYBOARD_FOCUS = [False]                # did the focus last move by keyboard (not by a click)?
+
+
+def note_focus_change(_old, _new):
+    """Connected to QApplication.focusChanged: a focus change while a mouse button is down came from a click."""
+    _KEYBOARD_FOCUS[0] = QApplication.mouseButtons() == Qt.MouseButton.NoButton
+
+
+def focus_visible(widget):
+    """Focus rings show for keyboard focus only, never after a click."""
+    return _KEYBOARD_FOCUS[0] and widget.hasFocus()
+
+
 class SLabel(QLabel):
     """A label for glass: plain text with a faint 1 px shadow so it reads over
     bright parts of the picture. Style: 'text', 'muted', 'note', 'cap', 'title',
     'hud', 'dim', 'mono'."""
 
     STYLES = {
-        "text": (12.5, None, TEXT, 0.4),
+        "text": (13.0, None, TEXT, 0.4),
         "muted": (12.0, None, MUTED, 0.4),
-        "note": (11.5, None, MUTED, 0.35),
-        "cap": (12.0, 600, TEXT, 0.4),
-        "title": (14.0, 600, TEXT, 0.4),
-        "h1": (16.0, 600, TEXT, 0.4),
-        "hud": (12.0, 500, "#ffffff", 0.6),
-        "hudb": (12.0, 600, "#ffffff", 0.6),
-        "dim": (12.0, 400, "#ffffffbd", 0.6),
-        "app": (12.0, 600, "#ffffffb3", 0.6),
-        "mono": (11.0, None, MUTED, 0.35),
+        "note": (12.0, None, MUTED, 0.35),
+        "cap": (13.0, 500, TEXT, 0.4),
+        "title": (14.0, 500, TEXT, 0.4),
+        "h1": (16.0, 500, TEXT, 0.4),
+        "hud": (13.0, 500, "#ffffff", 0.6),
+        "hudb": (13.0, 500, "#ffffff", 0.6),
+        "dim": (12.0, 400, "#bdffffff", 0.6),          # Qt reads 8 hex digits as #AARRGGBB
+        "app": (13.0, 500, "#b3ffffff", 0.6),
+        "mono": (12.0, None, MUTED, 0.35),
         "accent": (12.0, 500, None, 0.6),
     }
 
@@ -5834,6 +7573,7 @@ class SLabel(QLabel):
         if style == "note":
             self.setContentsMargins(0, 2, 0, 4)
         self.hide_when_empty = False
+        self.keep_colour = False             # True: stays readable inside a disabled row (it explains why)
 
     def setText(self, text):
         super().setText(text)
@@ -5848,7 +7588,7 @@ class SLabel(QLabel):
         if self._colour is None:
             return accent()
         c = QColor(self._colour)
-        if not self.isEnabled():
+        if not self.isEnabled() and not self.keep_colour:
             c.setAlphaF(c.alphaF() * 0.45)
         return c
 
@@ -5862,10 +7602,13 @@ class SLabel(QLabel):
         flags = int(self.alignment())
         if self.wordWrap():
             flags |= int(Qt.TextFlag.TextWordWrap)
-        elif not (self.alignment() & Qt.AlignmentFlag.AlignRight):
-            fm = QFontMetricsF(self.font())
-            if "\n" not in text:
-                text = fm.elidedText(text, Qt.TextElideMode.ElideRight, r.width())
+        elif not (self.alignment() & Qt.AlignmentFlag.AlignRight) and "\n" not in text:
+            key = (text, r.width(), self.font().key())           # labels repaint on every frame of a drag
+            memo = getattr(self, "_elided", None)
+            if memo is None or memo[0] != key:
+                memo = (key, QFontMetricsF(self.font()).elidedText(text, Qt.TextElideMode.ElideRight, r.width()))
+                self._elided = memo
+            text = memo[1]
         if self._style == "mono":
             flags |= int(Qt.TextFlag.TextExpandTabs)
         p.setFont(self.font())
@@ -5878,9 +7621,11 @@ class SLabel(QLabel):
 
 
 class PressMixin:
-    """Jelly press feedback: squash quickly on press, wobble back on release."""
+    """Press feedback: shrink a touch on press and ease back on release (with
+    Lively motion: squash and wobble back)."""
 
     press_scale = (0.84, 0.84)
+    calm_press = 0.97
 
     def _init_press(self):
         self._sd = SpringDriver(self.update)
@@ -5890,8 +7635,9 @@ class PressMixin:
 
     def _press(self, down):
         if down:
-            self._sx.set(self.press_scale[0], 2600, 95)
-            self._sy.set(self.press_scale[1], 2600, 95)
+            sx, sy = self.press_scale if motion_lively() else (self.calm_press, self.calm_press)
+            self._sx.set(sx, 2600, 95)
+            self._sy.set(sy, 2600, 95)
         else:
             self._sx.set(1.0, 440, 13)
             self._sy.set(1.0, 440, 13)
@@ -5927,8 +7673,8 @@ class GlassButton(PressMixin, QAbstractButton):
         self.press_scale = {"btn": (0.95, 0.88), "pri": (0.975, 0.9), "pre": (0.94, 0.94),
                             "flat": (0.95, 0.88)}.get(kind, (0.84, 0.84))
         self._init_press()
-        size = 13.0 if kind in ("pri", "app") else (12.5 if kind in ("tb", "btn", "flat", "pre") else 12.0)
-        self.setFont(ui_font(size, 600 if kind in ("pri", "app") else 500))
+        size = 13.0 if kind in ("pri", "app", "tb", "btn", "flat", "pre") else 12.0
+        self.setFont(ui_font(size, 500))
         self.icon_size = None               # overrides the kind's icon size
         self.pressed.connect(lambda: self._press(True))
         self.released.connect(lambda: self._press(False))
@@ -5958,7 +7704,7 @@ class GlassButton(PressMixin, QAbstractButton):
     def _kind_metrics(self):
         k = self.kind
         if k in ("tb", "app"):
-            return 30, 8, 16
+            return 32, 8, 16
         if k == "ib":
             return 24, 0, 13
         if k in ("cap", "capx"):
@@ -6004,23 +7750,14 @@ class GlassButton(PressMixin, QAbstractButton):
         self.update()
         super().leaveEvent(e)
 
-    def paintEvent(self, _event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+    def _paint_body(self, p, body, radius, state):
+        """Everything under the label and icon. Returns (label colour, text shadow, opacity for the label)."""
+        on, enabled, hover, down = state
         k = self.kind
-        r = QRectF(self.rect())
-        h, pad, isz = self._metrics()
-        body = QRectF(r.x(), (r.height() - h) / 2.0, r.width(), h) if k not in ("cap", "capx") else r
-        self._apply_press(p, body)
-        on = self.isChecked()
-        enabled = self.isEnabled()
-        hover = self._hover and enabled
-        down = self.isDown()
-        radius = {"tb": 8.0, "app": 8.0, "ib": 6.0, "pri": 11.0, "pre": 7.0, "cap": 0.0, "capx": 0.0}.get(k, 7.0)
         path = rounded(body, radius)
         fg = QColor("#ffffff")
         shadow_text = 0.0
+        opacity = 1.0
         if k == "app":
             shadow_text = 0.6
             if hover or down:
@@ -6052,49 +7789,50 @@ class GlassButton(PressMixin, QAbstractButton):
             p.drawLine(QPointF(body.x() + radius, body.y() + 0.5), QPointF(body.right() - radius, body.y() + 0.5))
             p.restore()
         elif k == "flat":
-            fg = QColor("#ffffff" if hover else "#d8d8de")
+            fg = QColor("#ffffff" if hover else MUTED)
             if on:
                 p.fillPath(path, white(0.14))
             elif hover:
                 p.fillPath(path, white(0.09))
+        elif k == "pri" and not enabled:
+            # a primary that cannot act drops its colour: it reads as unavailable, not as a faded call to action
+            fg = QColor(255, 255, 255, 107)
+            g = QLinearGradient(body.topLeft(), body.bottomLeft())
+            g.setColorAt(0, white(0.08))
+            g.setColorAt(1, white(0.04))
+            p.fillPath(path, QBrush(g))
         elif k == "pri":
+            # the accent, raised by one neutral shadow and a faint top light: no coloured glow, no gloss
             fg = QColor("#06131c")
             a = accent()
-            if not enabled:
-                a.setAlphaF(0.35)
-                fg = QColor(6, 19, 28, 140)
-            else:
-                glow = rounded(body.adjusted(4, 6, -4, 2), radius)
-                for i, al in ((3, 0.10), (2, 0.12), (1, 0.14)):
-                    p.fillPath(rounded(body.adjusted(-i * 1.5 + 4, i * 2.0, i * 1.5 - 4, i * 2.5), radius),
-                               QColor(a.red(), a.green(), a.blue(), int(255 * al)))
-                paint_small_shadow(p, glow, 2.0, 0.35)
-            if hover and enabled:
-                a = a.lighter(107)
+            if enabled and not down:
+                paint_small_shadow(p, path, 1.5, 0.45)
+            if hover:
+                a = a.lighter(106)
             p.fillPath(path, a)
             g = QLinearGradient(body.topLeft(), body.bottomLeft())
-            g.setColorAt(0, white(0.34))
-            g.setColorAt(0.54, white(0.0))
+            g.setColorAt(0, white(0.10))
+            g.setColorAt(1, black(0.06))
             p.fillPath(path, QBrush(g))
             p.save()
             p.setClipPath(path)
-            p.setPen(QPen(white(0.5), 1.0))
+            p.setPen(QPen(white(0.22 if not down else 0.0), 1.0))
             p.drawLine(QPointF(body.x() + radius, body.y() + 0.5), QPointF(body.right() - radius, body.y() + 0.5))
             p.restore()
         elif k == "ib":
-            fg = QColor("#ffffff" if hover or on else "#d0d0d6")
+            fg = QColor("#ffffff" if hover or on else MUTED)
             if on:
                 p.fillPath(path, white(0.16))
             elif hover:
                 p.fillPath(path, white(0.12))
             if self.idle and not hover:
-                p.setOpacity(0.34)
+                opacity = 0.34
         elif k in ("cap", "capx"):
             shadow_text = 0.7
             if hover:
                 p.fillRect(body, QColor("#c42b1c") if k == "capx" else white(0.14))
         elif k == "pre":
-            fg = QColor("#ffffff" if on else "#e4e4e8")
+            fg = QColor("#ffffff" if on else TEXT)
             if on:
                 paint_small_shadow(p, path, 2.0, 0.4)
                 g = QLinearGradient(body.topLeft(), body.bottomLeft())
@@ -6103,14 +7841,56 @@ class GlassButton(PressMixin, QAbstractButton):
                 p.fillPath(path, QBrush(g))
             elif hover:
                 p.fillPath(path, white(0.08))
+        return fg, shadow_text, opacity
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        k = self.kind
+        r = QRectF(self.rect())
+        h, pad, isz = self._metrics()
+        body = QRectF(r.x(), (r.height() - h) / 2.0, r.width(), h) if k not in ("cap", "capx") else r
+        on = self.isChecked()
+        enabled = self.isEnabled()
+        hover = self._hover and enabled
+        down = self.isDown()
+        radius = rad({"tb": 8.0, "app": 8.0, "ib": 6.0, "pri": 10.0, "pre": 8.0, "cap": 0.0, "capx": 0.0}.get(k, 8.0))
+        state = (on, enabled, hover, down)
+        if abs(self._sx.x - 1) > 1e-3 or abs(self._sy.x - 1) > 1e-3:
+            self._apply_press(p, body)                   # squashing: draw it as it is now
+            fg, shadow_text, opacity = self._paint_body(p, body, radius, state)
+        else:                                            # at rest: the body comes from a picture made once
+            dpr = max(1.0, self.devicePixelRatioF())     # per look (the glass under it repaints far more often)
+            key = (self.width(), self.height(), dpr, state, self.idle, accent().rgba(), APPEARANCE_VERSION[0])
+            cached = getattr(self, "_body_cache", None)
+            if cached is None or cached[0] != key:
+                pix = QPixmap(max(1, int(math.ceil(self.width() * dpr))), max(1, int(math.ceil(self.height() * dpr))))
+                pix.setDevicePixelRatio(dpr)
+                pix.fill(Qt.GlobalColor.transparent)
+                q = QPainter(pix)
+                q.setRenderHint(QPainter.RenderHint.Antialiasing)
+                fg, shadow_text, opacity = self._paint_body(q, body, radius, state)
+                q.end()
+                cached = (key, pix, QColor(fg), shadow_text, opacity)
+                self._body_cache = cached
+            p.drawPixmap(0, 0, cached[1])
+            fg, shadow_text, opacity = QColor(cached[2]), cached[3], cached[4]
+        if opacity < 1.0:
+            p.setOpacity(opacity)
         if not enabled and k not in ("pri",):
             fg.setAlphaF(0.42)
         text = self.text() if self.label_visible else ""
         if k in ("cap", "capx"):
             self._paint_caption(p, body, fg)
         else:
-            fm = QFontMetricsF(self.font())
-            tw = fm.horizontalAdvance(text) if text else 0.0
+            fkey = self.font().key()
+            m = getattr(self, "_tw_memo", None)
+            if m is None or m[0] != (text, fkey):
+                fm = QFontMetricsF(self.font())
+                m = ((text, fkey), fm, fm.horizontalAdvance(text) if text else 0.0)
+                self._tw_memo = m
+            fm, tw = m[1], m[2]
             iw = isz if self._icon else 0.0
             gap = 6.0 if (text and self._icon) else 0.0
             if k == "pre":
@@ -6123,18 +7903,23 @@ class GlassButton(PressMixin, QAbstractButton):
                 x += iw + gap
             if text:
                 if k == "pre" and on:
-                    p.setFont(ui_font(12.5, 600))
+                    p.setFont(ui_font(13.0, 500))
                 else:
                     p.setFont(self.font())
                 tr = QRectF(x, body.y(), body.right() - x - (pad if k == "pre" else 0), body.height())
                 al = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
                 shown = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(10.0, tr.width() + 1))
                 draw_text(p, tr, int(al), shown, fg, shadow_text or (0.4 if k in ("btn", "flat", "pre") else 0))
-        if self.hasFocus() and k not in ("cap", "capx"):
+        if focus_visible(self) and k not in ("cap", "capx"):
             p.setOpacity(1.0)
-            p.setPen(QPen(accent(), 2.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPath(rounded(body.adjusted(1, 1, -1, -1), radius))
+            if k == "pri" and enabled:           # an accent ring would vanish into the accent fill
+                p.setPen(QPen(QColor("#ffffff"), 2.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(rounded(body.adjusted(2, 2, -2, -2), max(1.0, radius - 1.5)))
+            else:
+                p.setPen(QPen(accent(), 2.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(rounded(body.adjusted(1, 1, -1, -1), radius))
         p.end()
 
     def _paint_caption(self, p, r, fg):
@@ -6183,7 +7968,6 @@ class Switch(PressMixin, QAbstractButton):
         self._drv = SpringDriver(self.update, on_step=self._step_blob)
         self._pos = self._drv.spring(1.0 if checked else 0.0, 300, 20, 0.002)
         self._blob = 1.0                         # 0..1 progress of the landing wobble
-        self._user = False
         self.setChecked(bool(checked))
         self._pos.snap(1.0 if checked else 0.0)
         w, h = (26, 15) if small else (36, 20)
@@ -6194,23 +7978,28 @@ class Switch(PressMixin, QAbstractButton):
     def sizeHint(self):
         return QSize(26, 15) if self.small else QSize(36, 20)
 
+    # Qt does not call checkStateSet() for a click (only for setChecked() from code),
+    # so a click moves the knob from nextCheckState() and code moves it from checkStateSet().
     def nextCheckState(self):
-        self._user = True
         super().nextCheckState()
+        self._move_knob(animate=True)
 
     def checkStateSet(self):
         super().checkStateSet()
+        self._move_knob(animate=False)
+
+    def _move_knob(self, animate):
         target = 1.0 if self.isChecked() else 0.0
-        if self._user and motion_on():
+        if animate and motion_on():
             self._pos.set(target)
-            self._blob = 0.0
+            self._blob = 0.0 if motion_lively() else 1.0
             self._drv.hold = self._blob_running
             self._drv.kick()
         else:
+            self._drv.stop()
             self._pos.snap(target)
             self._blob = 1.0
             self.update()
-        self._user = False
 
     def _blob_running(self):
         return self._blob < 1.0
@@ -6220,7 +8009,33 @@ class Switch(PressMixin, QAbstractButton):
             self._blob = min(1.0, self._blob + dt / 0.6)
 
     def paintEvent(self, _event):
+        if self._drv.running() or self._blob < 1.0:
+            p = QPainter(self)                           # moving: draw each frame as it is
+            self._paint(p)
+            p.resetTransform()
+            p.setOpacity(1.0)
+            self._paint_focus(p)
+            p.end()
+            return
+        dpr = max(1.0, self.devicePixelRatioF())         # at rest: one picture per look, reused while the
+        key = (self.width(), self.height(), dpr, self._pos.x, self.isDown(), self.isChecked(),   # glass under
+               self.isEnabled(), self.small, accent().rgba(), APPEARANCE_VERSION[0])            # it repaints
+        cached = getattr(self, "_cache", None)
+        if cached is None or cached[0] != key:
+            pix = QPixmap(max(1, int(math.ceil(self.width() * dpr))), max(1, int(math.ceil(self.height() * dpr))))
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(Qt.GlobalColor.transparent)
+            q = QPainter(pix)
+            self._paint(q)
+            q.end()
+            cached = (key, pix)
+            self._cache = cached
         p = QPainter(self)
+        p.drawPixmap(0, 0, cached[1])
+        self._paint_focus(p)
+        p.end()
+
+    def _paint(self, p):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = float(self.width()), float(self.height())
         track = QRectF(0, 0, W, H)
@@ -6250,7 +8065,7 @@ class Switch(PressMixin, QAbstractButton):
         x = 2.0 + travel * t
         if down and self.isChecked():
             x = 2.0 + travel * t
-        sx, sy = jello_scale(self._blob) if self._blob < 1.0 else (1.0, 1.0)
+        sx, sy = jello_scale(self._blob) if self._blob < 1.0 and motion_lively() else (1.0, 1.0)
         kr = QRectF(x, 2.0, kw, k)
         c = kr.center()
         p.translate(c)
@@ -6259,20 +8074,24 @@ class Switch(PressMixin, QAbstractButton):
         knob = rounded(kr, k / 2.0)
         paint_small_shadow(p, knob, 1.0, 0.6)
         p.fillPath(knob, QColor("#f6f6f8"))
-        p.end()
-        if self.hasFocus():
-            q = QPainter(self)
-            q.setRenderHint(QPainter.RenderHint.Antialiasing)
-            q.setPen(QPen(accent(), 1.5))
-            q.drawPath(rounded(track.adjusted(0.75, 0.75, -0.75, -0.75), H / 2.0))
-            q.end()
+
+    def _paint_focus(self, p):
+        """Keyboard focus: a ring just inside the track, white on the accent switch (an accent ring would
+        vanish into an 'on' track) and accent on the neutral section switch."""
+        if focus_visible(self):
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            H = float(self.height())
+            p.setPen(QPen(accent() if self.small else QColor("#ffffff"), 1.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(rounded(QRectF(0.75, 0.75, self.width() - 1.5, H - 1.5), H / 2.0 - 0.75))
 
 
 class SwitchRow(QWidget):
-    """A label with a switch on the right; clicking the label toggles it too."""
+    """A label with a switch on the right; clicking the label toggles it too.
+    off_note: shown in place of the switch while the row is disabled, saying why."""
     toggled = Signal(bool)
 
-    def __init__(self, text, checked=False, tip="", style="text"):
+    def __init__(self, text, checked=False, tip="", style="text", off_note=""):
         super().__init__()
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -6280,11 +8099,24 @@ class SwitchRow(QWidget):
         self.label = SLabel(text, style, wrap=True)
         self.switch = Switch(checked)
         lay.addWidget(self.label, 1)
+        self.off_note = None
+        if off_note:
+            self.off_note = SLabel(off_note, "note", wrap=False)
+            self.off_note.setContentsMargins(0, 0, 0, 0)
+            self.off_note.keep_colour = True
+            self.off_note.hide()
+            lay.addWidget(self.off_note, 0, Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self.switch, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.setMinimumHeight(30)
+        self.setMinimumHeight(32)
         self.switch.toggled.connect(self.toggled.emit)
         if tip:
             self.setToolTip(tip)
+
+    def show_off_note(self, show):
+        """Swap the switch for the note (the row is unavailable for the reason it gives) or back."""
+        if self.off_note is not None:
+            self.off_note.setVisible(bool(show))
+            self.switch.setVisible(not show)
 
     def isChecked(self):
         return self.switch.isChecked()
@@ -6388,7 +8220,7 @@ class MicroSlider(QWidget):
         if e.button() != Qt.MouseButton.LeftButton or not self.isEnabled():
             return
         self._down = True
-        self._q.set(1.22)
+        self._q.set(1.22 if motion_lively() else 1.12)
         self.sliderPressed.emit()
         self.setValue(self._pos_at(e.position().x()), animate=True)
         self._drv.hold = lambda: self._down
@@ -6472,7 +8304,7 @@ class MicroSlider(QWidget):
             p.fillRect(QRectF(W / 2.0 - 0.5, cy - 4.5, 1.0, 9.0), white(0.5))
         # the droplet and its trailing bead
         q = self._q.x
-        stretch = min(0.42, abs(self._kx.v) / 1000.0)
+        stretch = min(0.42, abs(self._kx.v) / 1000.0) if motion_lively() else 0.0
         sx, sy = q * (1.0 + stretch), q / (1.0 + stretch * 0.7)
         tx = self._tx.x
         kr, br = 5.5, 4.0
@@ -6500,7 +8332,7 @@ class MicroSlider(QWidget):
                 drop = drop.united(bridge)
         paint_small_shadow(p, drop, 1.0, 0.65)
         p.fillPath(drop, QColor("#f6f6f8"))
-        if self.hasFocus():
+        if focus_visible(self):
             p.setPen(QPen(accent(), 1.5))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(QPointF(kx, cy), kr * sx + 2.5, kr * sy + 2.5)
@@ -6519,9 +8351,9 @@ class ValueEdit(QLineEdit):
         self._special = None
         self.setObjectName("val")
         self.setFixedWidth(width)
-        self.setFixedHeight(22)
+        self.setFixedHeight(24)
         self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.setFont(ui_font(12.0))
+        self.setFont(ui_font(13.0))
         self.setToolTip("Click to type a value")
         self.editingFinished.connect(self._finish)
 
@@ -6573,7 +8405,9 @@ class ValueEdit(QLineEdit):
         except ValueError:
             self.setText(self.text_for(self._value) if not self.hasFocus() else self.text())
             return
-        if abs(v - self._value) > 1e-9:
+        # the box shows the value rounded: leaving it unchanged (Tab, Esc, a click away) must not
+        # write the rounded number back (5509.7 K would become 5510 K and white balance 'Custom')
+        if abs(v - round(self._value, self._decimals)) > 1e-9:
             self.edited.emit(v)
 
 
@@ -6603,7 +8437,7 @@ class ParamSlider(QWidget):
         lay.addWidget(self.title, 0)
         lay.addWidget(self.slider, 1)
         lay.addWidget(self.spin, 0)
-        self.setMinimumHeight(30)
+        self.setMinimumHeight(32)
         if tip:
             self.slider.setToolTip(tip)
             self.title.setToolTip(tip + "\nDouble-click to reset.")
@@ -6730,7 +8564,7 @@ class SegmentedControl(QWidget):
             self.changed.emit(self.key())
 
     def sizeHint(self):
-        fm = QFontMetricsF(ui_font(12.0, 600))
+        fm = QFontMetricsF(ui_font(12.0, 500))
         w = sum(fm.horizontalAdvance(t) + 14 for t, _ in self._items) + 4
         return QSize(int(w), 28)
 
@@ -6742,7 +8576,7 @@ class SegmentedControl(QWidget):
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton and self.isEnabled():
             self._down = self._seg_at(e.position().x())
-            self._sq.set(0.94, 2600, 95)
+            self._sq.set(0.94 if motion_lively() else 0.98, 2600, 95)
             self._drv.kick()
 
     def mouseReleaseEvent(self, e):
@@ -6778,7 +8612,7 @@ class SegmentedControl(QWidget):
         W, H = float(self.width()), float(self.height())
         if not self.isEnabled():
             p.setOpacity(0.45)
-        outer = rounded(QRectF(0, 0, W, H), 9.0)
+        outer = rounded(QRectF(0, 0, W, H), rad(9.0))
         p.fillPath(outer, black(0.36))
         p.save()
         p.setClipPath(outer)
@@ -6794,7 +8628,7 @@ class SegmentedControl(QWidget):
             p.translate(c)
             p.scale(self._sq.x, self._sq.x)
             p.translate(-c)
-        tp = rounded(th, 7.0)
+        tp = rounded(th, rad(7.0))
         paint_small_shadow(p, tp, 2.0, 0.5)
         g = QLinearGradient(th.topLeft(), th.bottomLeft())
         g.setColorAt(0, white(0.30))
@@ -6804,15 +8638,15 @@ class SegmentedControl(QWidget):
         for i, (label, _key) in enumerate(self._items):
             r = QRectF(2.0 + i * seg, 2.0, seg, H - 4.0)
             on = i == self._i
-            col = QColor("#ffffff" if on or i == self._hover else "#d6d6dc")
-            f = ui_font(12.0, 600 if on else 400)
+            col = QColor("#ffffff" if on or i == self._hover else MUTED)
+            f = ui_font(12.0, 500 if on else 400)
             fm = QFontMetricsF(f)
             text = fm.elidedText(label, Qt.TextElideMode.ElideRight, r.width() - 8)
             draw_text(p, r, int(Qt.AlignmentFlag.AlignCenter), text, col, 0.4, f)
-        if self.hasFocus():
+        if focus_visible(self):
             p.setPen(QPen(accent(), 1.5))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPath(rounded(QRectF(0.75, 0.75, W - 1.5, H - 1.5), 9.0))
+            p.drawPath(rounded(QRectF(0.75, 0.75, W - 1.5, H - 1.5), rad(9.0)))
         p.end()
 
 
@@ -6822,19 +8656,349 @@ def compact(combo):
     combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
     combo.setMinimumContentsLength(8)
     combo.setFixedHeight(28)
-    combo.setFont(ui_font(12.5))
+    combo.setFont(ui_font(13.0))
     combo.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
     return combo
 
 
+class CurveEditor(QWidget):
+    """IDC's tone curve palette: four point curves (Y, R, G, B) on IDC's 0..511 grid, the
+    picture's histogram behind them. Click the line to add a point (7 at most, ends
+    included), drag a point to move it, drag it off the graph or double-click it to take
+    it out. With the keyboard: arrows move the selected point (Shift: 8 times as far),
+    [ and ] select the previous or next point, Delete takes it out."""
+    changed = Signal()
+    picked = Signal()                            # the selected point changed or moved
+    PAD = 7.0                                    # room around the graph for the points
+    COLOURS = {0: (244, 244, 246), 1: (255, 104, 98), 2: (92, 214, 120), 3: (96, 156, 255)}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._curves = [list(TONE_CURVE_LINE) for _ in range(4)]
+        self._ch = 0
+        self._sel = None                         # index of the selected point on this channel
+        self._hover = None
+        self._drag = None                        # (index, removing) while a point is dragged
+        self._hist = None
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(140)
+        self.setToolTip("Click the line to add a point (up to 7), drag a point to move it, and drag it off the "
+                        "graph or double-click it to take it out. Arrow keys move the selected point, [ and ] "
+                        "pick the previous or next one, Delete takes it out.")
+
+    # ---- the model
+    def set_curves(self, curves):
+        """An Edit's tone_curve field: () or four point tuples (Y, R, G, B)."""
+        self._curves = [list(tone_curve_points(curves, i)) for i in range(4)]
+        if self._drag is None and (self._sel is None or self._sel >= len(self._curves[self._ch])):
+            self._set_sel(None)
+        self.picked.emit()
+        self.update()
+
+    def curves(self):
+        """The Edit field for what the graph shows: () when every curve is a straight line."""
+        out = tuple(tuple((int(x), int(y)) for x, y in c) for c in self._curves)
+        return () if all(c == TONE_CURVE_LINE for c in out) else out
+
+    def channel(self):
+        return self._ch
+
+    def selected(self):
+        """(input, output) of the selected point on IDC's 0..511 grid, or None."""
+        pts = self._curves[self._ch]
+        return tuple(pts[self._sel]) if self._sel is not None and self._sel < len(pts) else None
+
+    def _set_sel(self, i):
+        if i != self._sel:
+            self._sel = i
+            self.picked.emit()
+
+    def set_channel(self, i):
+        self._ch = int(i)
+        self._hover = self._drag = None
+        self._set_sel(None)
+        self.update()
+
+    def reset_channel(self):
+        if self._curves[self._ch] != list(TONE_CURVE_LINE):
+            self._curves[self._ch] = list(TONE_CURVE_LINE)
+            self._set_sel(None)
+            self.update()
+            self.changed.emit()
+
+    def set_histogram(self, hist):
+        self._hist = hist
+        self.update()
+
+    # ---- geometry
+    def heightForWidth(self, w):
+        return int(min(260, max(140, w * 0.82)))
+
+    def hasHeightForWidth(self):
+        return True
+
+    def sizeHint(self):
+        return QSize(280, self.heightForWidth(280))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        h = self.heightForWidth(self.width())
+        if self.height() != h:
+            self.setFixedHeight(h)
+
+    def _plot(self):
+        p = self.PAD
+        return QRectF(p, p, max(10.0, self.width() - 2 * p), max(10.0, self.height() - 2 * p))
+
+    def _to_px(self, x, y):
+        r = self._plot()
+        return QPointF(r.left() + x / TONE_CURVE_MAX * r.width(), r.bottom() - y / TONE_CURVE_MAX * r.height())
+
+    def _from_px(self, pos):
+        r = self._plot()
+        x = (pos.x() - r.left()) / r.width() * TONE_CURVE_MAX
+        y = (r.bottom() - pos.y()) / r.height() * TONE_CURVE_MAX
+        return x, y
+
+    def _hit(self, pos):
+        best, bd = None, 9.0
+        for i, (x, y) in enumerate(self._curves[self._ch]):
+            q = self._to_px(x, y)
+            d = math.hypot(q.x() - pos.x(), q.y() - pos.y())
+            if d <= bd:
+                best, bd = i, d
+        return best
+
+    def _curve_y(self, x):
+        """The curve's output (0..511) at input x (0..511), as IDC's table has it."""
+        lut = _curve_lut_cached(tuple(self._curves[self._ch]))
+        return float(lut[int(round(min(max(x, 0.0), TONE_CURVE_MAX) / TONE_CURVE_MAX * 65535))]) / 65535 * TONE_CURVE_MAX
+
+    # ---- editing
+    def _move(self, i, x, y):
+        pts = self._curves[self._ch]
+        lo = pts[i - 1][0] + 1 if i > 0 else 0
+        hi = pts[i + 1][0] - 1 if i < len(pts) - 1 else TONE_CURVE_MAX
+        nx = int(round(min(max(x, lo), hi)))
+        ny = int(round(min(max(y, 0), TONE_CURVE_MAX)))
+        if (nx, ny) != tuple(pts[i]):
+            pts[i] = (nx, ny)
+            self.changed.emit()
+            self.picked.emit()
+        self.update()
+
+    def _remove(self, i):
+        pts = self._curves[self._ch]
+        if 0 < i < len(pts) - 1:
+            del pts[i]
+            self._sel = None
+            self._set_sel(min(i, len(pts) - 2) if len(pts) > 2 else None)
+            self.changed.emit()
+            self.update()
+
+    def _add(self, x):
+        """A new point on the line at input x; its index, or None (full, or too close to another)."""
+        pts = self._curves[self._ch]
+        x = int(round(x))
+        if len(pts) >= TONE_CURVE_POINTS or not pts[0][0] < x < pts[-1][0] or any(p[0] == x for p in pts):
+            return None
+        y = int(round(self._curve_y(x)))
+        i = next(k for k, p in enumerate(pts) if p[0] > x)
+        pts.insert(i, (x, y))
+        self.changed.emit()
+        return i
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(e)
+        pos = e.position()
+        i = self._hit(pos)
+        if i is None:
+            x, _y = self._from_px(pos)
+            i = self._add(x)
+        if i is not None:
+            self._set_sel(i)
+            self._drag = (i, False)
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        pos = e.position()
+        if self._drag is not None:
+            i = self._drag[0]
+            r = self._plot()
+            pts = self._curves[self._ch]
+            inner = 0 < i < len(pts) - 1
+            away = (pos.y() < r.top() - 24 or pos.y() > r.bottom() + 24 or pos.x() < r.left() - 24
+                    or pos.x() > r.right() + 24)
+            self._drag = (i, inner and away)
+            x, y = self._from_px(pos)
+            self._move(i, x, y)
+            return
+        h = self._hit(pos)
+        if h != self._hover:
+            self._hover = h
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self._drag is not None:
+            i, removing = self._drag
+            self._drag = None
+            if removing:
+                self._remove(i)
+            self.update()
+
+    def mouseDoubleClickEvent(self, e):
+        i = self._hit(e.position())
+        if i is not None:
+            self._remove(i)
+
+    def leaveEvent(self, e):
+        self._hover = None
+        self.update()
+        super().leaveEvent(e)
+
+    _KEYS = (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_BracketLeft,
+             Qt.Key.Key_BracketRight, Qt.Key.Key_Delete, Qt.Key.Key_Backspace)
+
+    def event(self, ev):
+        if ev.type() == QEvent.Type.ShortcutOverride and ev.key() in self._KEYS:
+            ev.accept()                          # these keys work the curve while it has focus
+            return True
+        return super().event(ev)
+
+    def keyPressEvent(self, e):
+        pts = self._curves[self._ch]
+        k = e.key()
+        if k in (Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight):
+            n = len(pts)
+            s = self._sel if self._sel is not None else (n - 1 if k == Qt.Key.Key_BracketRight else 0)
+            self._set_sel((s + (1 if k == Qt.Key.Key_BracketRight else -1)) % n)
+            self.update()
+        elif k in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            if self._sel is not None:
+                self._remove(self._sel)
+        elif k in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+            if self._sel is None:
+                self._set_sel(0)
+            step = 16 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else 2
+            dx = {Qt.Key.Key_Left: -step, Qt.Key.Key_Right: step}.get(k, 0)
+            dy = {Qt.Key.Key_Down: -step, Qt.Key.Key_Up: step}.get(k, 0)
+            x, y = pts[self._sel]
+            self._move(self._sel, x + dx, y + dy)
+        else:
+            super().keyPressEvent(e)
+
+    def focusInEvent(self, e):
+        super().focusInEvent(e)
+        self.update()
+
+    def focusOutEvent(self, e):
+        super().focusOutEvent(e)
+        self.update()
+
+    # ---- drawing
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = self._plot()
+        on = self.isEnabled()
+        p.fillPath(rounded(r, rad(6.0)), black(0.24))
+        if focus_visible(self):
+            p.setPen(QPen(accent(), 1.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(rounded(r.adjusted(-2.5, -2.5, 2.5, 2.5), rad(6.0) + 2.5))
+        p.save()
+        p.setClipPath(rounded(r, rad(6.0)))
+        h = self._hist
+        if h is not None and on:                 # the picture's histogram, behind the curve
+            vals = np.asarray(h[("l", "r", "g", "b")[self._ch]], dtype=np.float64)
+            top = float(np.sort(vals)[-3]) if vals.size > 3 else float(vals.max(initial=0.0))
+            if top > 0:
+                v = np.minimum(vals / top, 1.0)
+                path = QPainterPath(QPointF(r.left(), r.bottom()))
+                n = len(v)
+                for k in range(n):
+                    path.lineTo(r.left() + (k + 0.5) / n * r.width(), r.bottom() - v[k] * r.height() * 0.9)
+                path.lineTo(r.right(), r.bottom())
+                path.closeSubpath()
+                c = self.COLOURS[self._ch]
+                p.fillPath(path, rgba(c[0], c[1], c[2], 0.14 if self._ch else 0.10))
+        p.setPen(QPen(white(0.07), 1.0))
+        for k in (1, 2, 3):                      # quarters
+            x = r.left() + r.width() * k / 4.0
+            y = r.top() + r.height() * k / 4.0
+            p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+            p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+        pen = QPen(white(0.16), 1.0)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        p.setPen(pen)
+        p.drawLine(r.bottomLeft(), r.topRight())
+        # the other channels' curves, faintly, when they bend
+        for ch in range(4):
+            if ch != self._ch and self._curves[ch] != list(TONE_CURVE_LINE):
+                c = self.COLOURS[ch]
+                self._draw_curve(p, ch, QPen(rgba(c[0], c[1], c[2], 0.35 if on else 0.15), 1.2))
+        p.restore()
+        c = self.COLOURS[self._ch]
+        self._draw_curve(p, self._ch, QPen(rgba(c[0], c[1], c[2], 0.95 if on else 0.35), 2.0))
+        if not on:
+            p.end()
+            return
+        for i, (x, y) in enumerate(self._curves[self._ch]):
+            q = self._to_px(x, y)
+            removing = self._drag is not None and self._drag[0] == i and self._drag[1]
+            if i == self._hover or (self._drag is not None and self._drag[0] == i):
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(white(0.16))
+                p.drawEllipse(q, 9.0, 9.0)
+            p.setPen(QPen(black(0.55), 1.5))
+            if removing:
+                p.setPen(QPen(white(0.8), 1.5))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+            else:
+                p.setBrush(accent() if i == self._sel else QColor(244, 244, 246))
+            p.drawEllipse(q, 4.5, 4.5)
+        p.end()
+
+    def _draw_curve(self, p, ch, pen):
+        lut = _curve_lut_cached(tuple(self._curves[ch]))
+        r = self._plot()
+        n = max(2, int(r.width()))
+        xs = np.linspace(0.0, 1.0, n)
+        ys = lut[np.round(xs * 65535).astype(np.int64)].astype(np.float64) / 65535.0
+        poly = QPolygonF([QPointF(r.left() + x * r.width(), r.bottom() - y * r.height()) for x, y in zip(xs, ys)])
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolyline(poly)
+
+
 class NoWheelCombo(QComboBox):
-    """A combo box that leaves the mouse wheel to the panel it sits in."""
+    """A combo box that leaves the mouse wheel to the panel it sits in, and drops
+    down a glass menu (ComboMenu) instead of the system's list."""
+
+    _menu = None
 
     def wheelEvent(self, e):
-        if self.hasFocus() and self.view().isVisible():
-            super().wheelEvent(e)
-        else:
-            e.ignore()
+        e.ignore()
+
+    def showPopup(self):
+        win = self.window()
+        if self._menu is not None or not self.isEnabled() or self.count() == 0 or not hasattr(win, "layer_grab"):
+            if self._menu is None and not hasattr(win, "layer_grab"):
+                super().showPopup()              # a box outside the app's windows keeps the plain list
+            return
+        self._menu = ComboMenu(self)
+        self._menu.open_under()
+
+    def hidePopup(self):
+        if self._menu is not None:
+            self._menu.close_menu()
+        super().hidePopup()
+
+    def popup_open(self):
+        return self._menu is not None and self._menu.is_open()
 
 
 def combo_box(items=(), tip=""):
@@ -6873,14 +9037,18 @@ def hrow(*widgets, spacing=6, stretch=None):
 
 
 class Card(QFrame):
-    """A shaded card inside a glass panel. Its own bottom 6 px hold its shadow,
-    so cards stacked with no spacing sit 6 px apart."""
-    SHADOW = 6
+    """A shaded card inside a glass panel. Its own bottom 8 px hold its shadow,
+    so cards stacked with no spacing sit 8 px apart."""
+    SHADOW = 8
 
-    def __init__(self, parent=None, radius=11.0):
+    def __init__(self, parent=None, radius=12.0):
         super().__init__(parent)
-        self.radius = radius
+        self._r0 = radius
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+
+    @property
+    def radius(self):
+        return rad(self._r0)
 
     def body_rect(self):
         return QRectF(0.0, 0.0, float(self.width()), float(self.height() - self.SHADOW))
@@ -6910,7 +9078,7 @@ class Card(QFrame):
         p.end()
 
 
-def make_card(title="", spacing=1, margins=(12, 8, 12, 9)):
+def make_card(title="", spacing=0, margins=(12, 8, 12, 8)):
     """A card with an optional caption; returns (card, its layout)."""
     card = Card()
     lay = QVBoxLayout(card)
@@ -6976,13 +9144,30 @@ class FoldHeader(PressMixin, QWidget):
         else:
             super().keyPressEvent(e)
 
+    _FONTS = None
+
+    @classmethod
+    def _fonts(cls):
+        if cls._FONTS is None:
+            cls._FONTS = (ui_font(13.0, 500), ui_font(12.0))
+        return cls._FONTS
+
+    def _measure(self, key, fn):
+        """Text measurements are remembered: headers repaint on every frame of a zoom or drag."""
+        memo = self.__dict__.setdefault("_memo", {})
+        if key not in memo:
+            if len(memo) > 32:
+                memo.clear()
+            memo[key] = fn()
+        return memo[key]
+
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect())
         self._apply_press(p, r)
         if self._hover:
-            p.fillPath(rounded(r, 8.0), white(0.07))
+            p.fillPath(rounded(r, rad(8.0)), white(0.07))
         # chevron, turning from right (closed) to down (open)
         c = QPointF(r.x() + 13.0, r.center().y())
         p.save()
@@ -6991,25 +9176,24 @@ class FoldHeader(PressMixin, QWidget):
         draw_icon(p, "chev_r", QRectF(-5, -5, 10, 10), QColor(MUTED))
         p.restore()
         x = r.x() + 26.0
-        f = ui_font(12.5, 600)
-        fm = QFontMetricsF(f)
-        tw = fm.horizontalAdvance(self.title)
+        f, sf = self._fonts()
+        tw = self._measure(("w", self.title), lambda: QFontMetricsF(f).horizontalAdvance(self.title))
         draw_text(p, QRectF(x, r.y(), tw + 2, r.height()), int(Qt.AlignmentFlag.AlignVCenter),
-                  self.title, "#a9a9b2" if self.off else TEXT, 0.4, f)
+                  self.title, FAINT if self.off else TEXT, 0.4, f)
         if self.summary and self._rot.target < 0.5:
-            sf = ui_font(11.5)
             sx = x + tw + 10.0
             avail = r.right() - 8.0 - sx
             if avail > 20:
-                text = QFontMetricsF(sf).elidedText(self.summary, Qt.TextElideMode.ElideRight, avail)
+                text = self._measure(("e", self.summary, avail), lambda: QFontMetricsF(sf).elidedText(
+                    self.summary, Qt.TextElideMode.ElideRight, avail))
                 p.setOpacity(min(1.0, max(0.0, 1.0 - self._rot.x * 2.0)))
                 draw_text(p, QRectF(sx, r.y(), avail, r.height()),
                           int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight), text, MUTED, 0.35, sf)
-        if self.hasFocus():
+        if focus_visible(self):
             p.setOpacity(1.0)
             p.setPen(QPen(accent(), 1.5))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPath(rounded(r.adjusted(1, 1, -1, -1), 8.0))
+            p.drawPath(rounded(r.adjusted(1, 1, -1, -1), rad(8.0)))
         p.end()
 
 
@@ -7026,10 +9210,10 @@ class FoldCard(Card):
         self.key = key
         self._open = bool(open_)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 3, 0, Card.SHADOW)
+        outer.setContentsMargins(0, 2, 0, Card.SHADOW)
         outer.setSpacing(0)
         head = QHBoxLayout()
-        head.setContentsMargins(3, 0, 10, 0)
+        head.setContentsMargins(4, 0, 12, 0)
         head.setSpacing(5)
         self.header = FoldHeader(title)
         head.addWidget(self.header, 1)
@@ -7042,14 +9226,14 @@ class FoldCard(Card):
         head.addWidget(self.switch, 0, Qt.AlignmentFlag.AlignVCenter)
         hw = QWidget()
         hw.setLayout(head)
-        hw.setFixedHeight(34)
+        hw.setFixedHeight(36)
         outer.addWidget(hw)
         self.clip = QWidget()                      # its height animates; the body inside keeps its size
         self.clip.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.body = QWidget(self.clip)
         self.body_layout = QVBoxLayout(self.body)
-        self.body_layout.setContentsMargins(12, 0, 12, 9)
-        self.body_layout.setSpacing(1)
+        self.body_layout.setContentsMargins(12, 0, 12, 8)
+        self.body_layout.setSpacing(0)
         outer.addWidget(self.clip)
         self._drv = SpringDriver(self._frame)
         self._h = self._drv.spring(1.0 if open_ else 0.0, 300, 26, 0.002)
@@ -7164,13 +9348,26 @@ class FoldCard(Card):
 
 
 class Veil(QWidget):
-    """Invisible layer under an open menu: a click anywhere else closes the menu."""
+    """Invisible layer under an open menu: a click anywhere else closes the menu. It
+    also draws the menu's shadow, over the panels and the picture alike."""
     clicked = Signal()
 
-    def __init__(self, parent):
+    def __init__(self, parent, owner=None):
         super().__init__(parent)
+        self.owner = owner
+        self._shadow_rect = None
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.hide()
+
+    def shadow_moved(self):
+        """The menu moved, showed or faded: repaint where its shadow was and where it is now."""
+        o = self.owner
+        spec = GLASS_KINDS[o.glass_kind] if o is not None else None
+        new = shadow_area(QRectF(o.geometry()), spec["shadow"]) if o is not None and o.isVisible() else None
+        for r in (self._shadow_rect, new):
+            if r is not None:
+                self.update(r)
+        self._shadow_rect = new
 
     def mousePressEvent(self, e):
         self.clicked.emit()
@@ -7180,27 +9377,157 @@ class Veil(QWidget):
         self.clicked.emit()
 
     def paintEvent(self, _e):
-        pass
+        o = self.owner
+        if o is None or not o.isVisible():
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setOpacity(o.reveal.live_amount(o))
+        spec = GLASS_KINDS[o.glass_kind]
+        paint_shadow(p, QRectF(o.geometry()), spec["r"], spec["shadow"])
+        p.end()
+
+
+class GlassSlide:
+    """Slides a live glass panel in from beyond the window's edge. Its glass keeps
+    rendering whatever is behind it on every frame and its shadow moves with it
+    (a still picture of the panel showed a stale backdrop and square dark corners)."""
+
+    def __init__(self, widget, on_move):
+        self.w = widget
+        self.on_move = on_move                   # called after each step (the canvas redraws the shadow)
+        self.final = None
+        self.dx = self.dy = 0.0
+        self._drv = SpringDriver(self._frame, on_done=self._done)
+        self._t = self._drv.spring(1.0, 260, 30, 0.002)
+
+    def busy(self):
+        return self._drv.running()
+
+    def place(self, rect):
+        """Where the panel belongs. While it slides it keeps heading for the new place."""
+        self.final = QRect(rect)
+        if self.busy():
+            if self.w.size() != rect.size():
+                self.w.resize(rect.size())
+            self._apply()
+        else:
+            self.w.setGeometry(rect)
+
+    def slide_in(self, dx, dy):
+        if self.final is None:
+            self.final = self.w.geometry()
+        self.dx, self.dy = float(dx), float(dy)
+        if not motion_on() or not self.w.window().isVisible():
+            self.w.setGeometry(self.final)
+            self.w.show()
+            self.on_move()
+            return
+        self._t.snap(0.0)
+        self._t.target = 1.0
+        self.w.resize(self.final.size())
+        self._apply()
+        self.w.show()
+        self._drv.kick()
+
+    def stop(self):
+        if self.busy():
+            self._drv.stop()
+            if self.final is not None:
+                self.w.setGeometry(self.final)
+
+    def _apply(self):
+        f = 1.0 - min(1.0, max(0.0, self._t.x))
+        self.w.move(self.final.x() + int(round(self.dx * f)), self.final.y() + int(round(self.dy * f)))
+
+    def _frame(self):
+        self._apply()
+        self.on_move()
+
+    def _done(self):
+        if self.final is not None:
+            self.w.setGeometry(self.final)
+        self.on_move()
 
 
 class Reveal(QWidget):
-    """Plays a widget's entrance: a still picture of it grows from one corner
-    (or slides in) with a jelly wobble, then the live widget takes over."""
+    """Plays a widget's entrance. Calm motion: the live widget fades in and rises a
+    few pixels, so its glass shows what is behind it all the way. Lively motion: a
+    still picture of it grows from one corner (or slides in) with a jelly wobble,
+    then the live widget takes over."""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self._drv = SpringDriver(self.update, on_done=self._done)
+        self._drv = SpringDriver(self._frame, on_done=self._done)
         self._s = self._drv.spring(1.0, 360, 12, 0.002)
         self._o = self._drv.spring(1.0, 420, 34, 0.004)
         self._d = self._drv.spring(0.0, 300, 22, 0.05)
         self._target = None
         self._pix = None
+        self._live = None                # [final position, opacity effect, position last set] while a live entrance plays
         self.hide()
 
     def busy_with(self, target):
-        return self._target is target and self.isVisible()
+        return self._target is target and (self.isVisible() or self._live is not None)
+
+    def live_amount(self, target):
+        """How far a live entrance of target has faded in (1 when none is playing)."""
+        if self._live is None or self._target is not target:
+            return 1.0
+        return max(0.0, min(1.0, self._o.x))
+
+    def _play_live(self, target, offset):
+        self._target = target
+        self._off0 = offset
+        effect = QGraphicsOpacityEffect(target)
+        effect.setOpacity(0.0)
+        target.setGraphicsEffect(effect)
+        self._live = [target.pos(), effect, None]
+        self._s.snap(0.0)
+        self._s.target = 1.0
+        self._o.snap(0.0)
+        self._o.target = 1.0
+        self._apply_live()
+        target.show()
+        target.raise_()
+        self._drv.kick()
+
+    def _final_pos(self, target):
+        """Where the live widget ends up, following it if its owner moved it meanwhile."""
+        live = self._live
+        if live[2] is not None and target.pos() != live[2]:
+            live[0] = target.pos() - (live[2] - live[0])
+        return live[0]
+
+    def _apply_live(self):
+        pos, effect = self._final_pos(self._target), self._live[1]
+        f = 1.0 - min(1.0, max(0.0, self._s.x))
+        at = QPoint(pos.x() + int(round(self._off0[0] * f)), pos.y() + int(round(self._off0[1] * f)))
+        self._target.move(at)
+        self._live[2] = at
+        effect.setOpacity(max(0.0, min(1.0, self._o.x)))
+        self._shadow_follows(self._target)
+
+    @staticmethod
+    def _shadow_follows(target):
+        """Its shadow is drawn by what lies under it: the canvas, a sheet's backdrop, or a menu's veil."""
+        veil = getattr(target, "veil", None)
+        if veil is not None:
+            veil.shadow_moved()
+            return
+        win = target.window()
+        if hasattr(win, "canvas"):
+            win.canvas.refresh_shadows()
+        elif target.parentWidget() is not None:
+            target.parentWidget().update()
+
+    def _frame(self):
+        if self._live is not None:
+            self._apply_live()
+        else:
+            self.update()
 
     def play(self, target, origin="tl", scale=(0.72, 0.72), offset=(0.0, 0.0), fade=True,
              k=360.0, c=12.0):
@@ -7210,7 +9537,15 @@ class Reveal(QWidget):
             target.raise_()
             return
         self.finish()
-        self._pix = target.grab()
+        if not motion_lively():      # calm: a short fade and rise of the live widget, no pop
+            self._play_live(target, tuple(max(-8.0, min(8.0, o * 0.5)) for o in offset))
+            return
+        dpr = max(1.0, target.devicePixelRatioF())
+        pix = QPixmap(max(1, int(math.ceil(target.width() * dpr))), max(1, int(math.ceil(target.height() * dpr))))
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.GlobalColor.transparent)
+        target.render(pix, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+        self._pix = pix
         geo = target.geometry()
         m = int(max(geo.width(), geo.height()) * 0.1 + max(abs(offset[0]), abs(offset[1])) + 6)
         self.setGeometry(geo.adjusted(-m, -m, m, m))
@@ -7238,6 +9573,14 @@ class Reveal(QWidget):
         target, self._target = self._target, None
         self._pix = None
         self.hide()
+        if target is not None and self._live is not None:
+            try:
+                target.move(self._final_pos(target))
+                target.setGraphicsEffect(None)
+                self._shadow_follows(target)
+            except RuntimeError:
+                pass
+        self._live = None
         if target is not None:
             try:
                 target.show()
@@ -7272,6 +9615,32 @@ class Reveal(QWidget):
         p.end()
 
 
+def render_part(p, widget, geo, rect):
+    """Paint the part of `widget` (at geo, in the same coordinates as rect) that lies inside
+    rect, into p, whose (0, 0) is rect's top left. (QWidget.render puts the top left of
+    the region it renders at the offset it is given, not the widget's own top left.)"""
+    inter = geo.intersected(rect)
+    if inter.isEmpty():
+        return
+    widget.render(p, inter.topLeft() - rect.topLeft(), QRegion(inter.translated(-geo.x(), -geo.y())),
+                  QWidget.RenderFlag.DrawChildren)
+
+
+def paint_open_menus(p, host, rect, menu=None):
+    """Paint the menus open in host, other than `menu`, with their shadows, into p
+    (whose (0, 0) is rect's top left): the ones a newer menu sits on."""
+    for pop in host.findChildren(Popover):
+        if pop is not menu and pop.isVisible() and pop.parentWidget() is host and not getattr(pop, "_gone", False):
+            spec = GLASS_KINDS[pop.glass_kind]
+            if not shadow_area(QRectF(pop.geometry()), spec["shadow"]).intersects(QRect(rect)):
+                continue
+            p.save()
+            p.translate(-rect.x(), -rect.y())
+            paint_shadow(p, QRectF(pop.geometry()), spec["r"], spec["shadow"])
+            p.restore()
+            render_part(p, pop, pop.geometry(), rect)
+
+
 class Popover(GlassMixin, QFrame):
     """A glass menu that pops open from its button with a jelly wobble.
     origin: the corner it grows from ('tl', 'tr', 'bl', 'br' or 'c')."""
@@ -7287,7 +9656,7 @@ class Popover(GlassMixin, QFrame):
         self.lay.setSpacing(6)
         if title:
             self.lay.addWidget(SLabel(title, "cap"))
-        self.veil = Veil(window)
+        self.veil = Veil(window, self)
         self.veil.clicked.connect(self.close_menu)
         self.reveal = Reveal(window)
         self._origin = "tl"
@@ -7309,6 +9678,8 @@ class Popover(GlassMixin, QFrame):
         self.veil.raise_()
         self.refresh_backdrop()
         self.reveal.play(self, origin, (0.72, 0.72), k=300.0, c=11.0)
+        fw = QApplication.focusWidget()
+        self._return_focus = (fw, _KEYBOARD_FOCUS[0]) if fw is not None and not self.isAncestorOf(fw) else None
         QTimer.singleShot(0, self.setFocus)
 
     def move_to(self, pos, origin=None):
@@ -7348,8 +9719,9 @@ class Popover(GlassMixin, QFrame):
     def refresh_backdrop(self):
         grab = getattr(self._win, "layer_grab", None)
         if grab is not None:
-            geo = self.geometry()
-            self.glass_source = StaticSource(grab(geo), self._win, geo.topLeft())
+            mg = int(math.ceil(GLASS_MARGIN)) + 1        # the rim reflects a little of what is around the menu
+            geo = self.geometry().adjusted(-mg, -mg, mg, mg)
+            self.glass_source = StaticSource(grab(geo, self), self._win, geo.topLeft())
         self._glass_key = None
         self.update()
 
@@ -7358,7 +9730,22 @@ class Popover(GlassMixin, QFrame):
         if not self.isVisible():
             return
         self.veil.hide()
+        back = getattr(self, "_return_focus", None)
+        self._return_focus = None
+        fw = QApplication.focusWidget()
+        had_focus = fw is not None and (fw is self or self.isAncestorOf(fw))
         self.hide()
+        try:
+            ok = back is not None and back[0].isVisible() and back[0].isEnabled()
+        except RuntimeError:                     # that control has gone
+            ok = False
+        if ok:
+            back[0].setFocus(Qt.FocusReason.PopupFocusReason)     # the focus goes back where it came from
+            _KEYBOARD_FOCUS[0] = back[1]
+            back[0].update()
+        elif had_focus and getattr(self._win, "canvas", None) is not None:
+            self._win.canvas.setFocus(Qt.FocusReason.PopupFocusReason)
+            _KEYBOARD_FOCUS[0] = False
         self.closed.emit()
 
     def keyPressEvent(self, e):
@@ -7367,10 +9754,27 @@ class Popover(GlassMixin, QFrame):
         else:
             super().keyPressEvent(e)
 
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.veil.shadow_moved()
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        self.veil.shadow_moved()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.veil.shadow_moved()
+
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.paint_glass(p, QRectF(self.rect()))
+        # a hairline of light along the top edge, as on the panels' cards
+        r = self.rect()
+        rad = GLASS_KINDS[self.glass_kind]["r"]
+        p.setPen(QPen(white(0.10), 1.0))
+        p.drawLine(QPointF(rad, 0.5), QPointF(r.width() - rad, 0.5))
         p.end()
 
     def event(self, ev):
@@ -7387,6 +9791,251 @@ class Popover(GlassMixin, QFrame):
             self.refresh_backdrop()
 
 
+class ComboRows(QWidget):
+    """The rows of a ComboMenu: the mouse and the keyboard move one highlight; the
+    current entry carries the accent bar; a long list scrolls."""
+    ROW = 28
+    MAX_ROWS = 12
+
+    def __init__(self, menu, rows, current):
+        super().__init__(menu)
+        self.menu = menu
+        self.rows = rows                         # [(text, enabled)]
+        self.current = current
+        self.active = current if 0 <= current < len(rows) else self._step(-1, +1)
+        self.top = 0                             # first row shown
+        self._pressed = -1
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFixedHeight(self.ROW * max(1, min(len(rows), self.MAX_ROWS)))
+        self._show(self.active, centre=True)
+
+    def visible_rows(self):
+        return max(1, min(len(self.rows), self.MAX_ROWS))
+
+    def _scroll_max(self):
+        return max(0, len(self.rows) - self.visible_rows())
+
+    def _show(self, i, centre=False):
+        """Scroll so row i is in view."""
+        if i < 0:
+            return
+        n = self.visible_rows()
+        if centre:
+            self.top = i - n // 2
+        elif i < self.top:
+            self.top = i
+        elif i >= self.top + n:
+            self.top = i - n + 1
+        self.top = max(0, min(self.top, self._scroll_max()))
+        self.update()
+
+    def _step(self, start, d):
+        """The next enabled row from start in direction d (-1 when there is none)."""
+        i = start + d
+        while 0 <= i < len(self.rows):
+            if self.rows[i][1]:
+                return i
+            i += d
+        return -1
+
+    def move_active(self, d, page=False):
+        if not self.rows:
+            return
+        if page:
+            target = max(0, min(len(self.rows) - 1, max(self.active, 0) + d * (self.visible_rows() - 1)))
+            j = target if self.rows[target][1] else self._step(target, d)
+            if j < 0:
+                j = self._step(target, -d)
+        else:
+            j = self._step(self.active, d)
+        if j >= 0:
+            self.active = j
+            self._show(j)
+
+    def jump(self, where):
+        j = self._step(-1, +1) if where == "first" else self._step(len(self.rows), -1)
+        if j >= 0:
+            self.active = j
+            self._show(j)
+
+    def type_ahead(self, ch):
+        """A letter: the next entry that starts with it."""
+        ch = ch.lower()
+        n = len(self.rows)
+        for k in range(1, n + 1):
+            i = (max(self.active, -1) + k) % n
+            text, enabled = self.rows[i]
+            if enabled and text.lstrip().lower().startswith(ch):
+                self.active = i
+                self._show(i)
+                return True
+        return False
+
+    def row_at(self, pos):
+        i = self.top + int(pos.y() // self.ROW)
+        return i if 0 <= i < len(self.rows) and 0 <= pos.x() < self.width() else -1
+
+    def mouseMoveEvent(self, e):
+        i = self.row_at(e.position())
+        if i >= 0 and self.rows[i][1] and i != self.active:
+            self.active = i
+            self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._pressed = self.row_at(e.position())
+        e.accept()
+
+    def mouseReleaseEvent(self, e):
+        i = self.row_at(e.position())
+        if e.button() == Qt.MouseButton.LeftButton and i >= 0 and i == self._pressed and self.rows[i][1]:
+            self.menu.choose(i)
+        self._pressed = -1
+        e.accept()
+
+    def wheelEvent(self, e):
+        steps = -e.angleDelta().y() / 120.0
+        if steps and self._scroll_max():
+            self.top = max(0, min(self._scroll_max(), self.top + int(math.copysign(max(1, round(abs(steps))), steps))))
+            self.update()
+        e.accept()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        font = ui_font(13.0)
+        p.setFont(font)
+        R = self.ROW
+        scroll = self._scroll_max() > 0
+        right = self.width() - (8 if scroll else 0)
+        for k in range(self.visible_rows()):
+            i = self.top + k
+            if i >= len(self.rows):
+                break
+            text, enabled = self.rows[i]
+            body = QRectF(0, k * R, right, R)
+            if i == self.active and enabled:
+                p.fillPath(rounded(body.adjusted(0, 1, 0, -1), rad(8.0)), white(0.12))
+            elif i == self.current:
+                p.fillPath(rounded(body.adjusted(0, 1, 0, -1), rad(8.0)), white(0.07))
+            if i == self.current:                # the chosen entry: a short accent bar, as in Windows' lists
+                p.fillPath(rounded(QRectF(body.left() + 2, body.center().y() - 7, 3, 14), 1.5), accent())
+            col = TEXT if enabled else FAINT
+            draw_text(p, body.adjusted(14, 0, -10, 0), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                      QFontMetricsF(font).elidedText(text, Qt.TextElideMode.ElideRight, body.width() - 24),
+                      col, 0.25)
+        if scroll:                               # where in the list the rows are
+            H = float(self.height())
+            n = len(self.rows)
+            h = max(18.0, H * self.visible_rows() / n)
+            y = (H - h) * self.top / max(1, self._scroll_max())
+            p.fillPath(rounded(QRectF(self.width() - 4, y + 2, 3, h - 4), 1.5), white(0.28))
+        p.end()
+
+
+class ComboMenu(Popover):
+    """The list a combo box drops down, as a glass menu like the others (the system's
+    plain list still looked like the app before its redesign). It opens under the box,
+    or over it when there is no room below, and is thrown away when it closes."""
+    PAD = 4
+
+    def __init__(self, combo):
+        win = combo.window()
+        model = combo.model()
+        rows = []
+        for i in range(combo.count()):
+            idx = model.index(i, combo.modelColumn(), combo.rootModelIndex())
+            rows.append((combo.itemText(i), bool(model.flags(idx) & Qt.ItemFlag.ItemIsEnabled)))
+        fm = QFontMetricsF(ui_font(13.0))
+        want = max([fm.horizontalAdvance(t) for t, _e in rows] + [0.0]) + 24 + 2 * self.PAD + 12
+        width = int(max(combo.width(), min(want, max(160, win.width() - 12))))
+        super().__init__(win, width)
+        self.combo = combo
+        self.lay.setContentsMargins(self.PAD, self.PAD, self.PAD, self.PAD)
+        self.lay.setSpacing(0)
+        self.list = ComboRows(self, rows, combo.currentIndex())
+        self.lay.addWidget(self.list)
+        self.closed.connect(self._dispose)
+        combo.installEventFilter(self)
+
+    def open_under(self):
+        combo, win = self.combo, self._win
+        self.layout().activate()
+        h = self.layout().sizeHint().height()
+        below = combo.mapTo(win, QPoint(0, combo.height() + 4))
+        if below.y() + h > win.height() - 6 and combo.mapTo(win, QPoint(0, 0)).y() - 4 - h >= 6:
+            self.open_at(combo.mapTo(win, QPoint(0, -4)), "bl")
+        else:
+            self.open_at(below, "tl")
+
+    def choose(self, i):
+        combo = self.combo
+        self.close_menu()
+        try:
+            if combo.currentIndex() != i:
+                combo.setCurrentIndex(i)
+            combo.activated.emit(i)
+            combo.textActivated.emit(combo.itemText(i))
+        except RuntimeError:                     # the box went while its list was open
+            pass
+
+    def close_menu(self):
+        if not getattr(self, "_gone", False):
+            super().close_menu()
+
+    def _dispose(self):
+        self._gone = True
+        try:
+            self.combo.removeEventFilter(self)
+            if getattr(self.combo, "_menu", None) is self:
+                self.combo._menu = None
+        except RuntimeError:
+            pass
+        for w in (self.veil, self.reveal, self):
+            w.deleteLater()
+
+    def eventFilter(self, obj, ev):
+        if obj is self.combo and ev.type() in (QEvent.Type.Hide, QEvent.Type.EnabledChange):
+            QTimer.singleShot(0, self.close_menu)
+        return False
+
+    _KEYS = {Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown, Qt.Key.Key_Home,
+             Qt.Key.Key_End, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space, Qt.Key.Key_Escape,
+             Qt.Key.Key_Tab, Qt.Key.Key_Backtab, Qt.Key.Key_F4}
+
+    def event(self, ev):
+        if ev.type() == QEvent.Type.ShortcutOverride:
+            mods = ev.modifiers() & ~(Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.KeypadModifier)
+            if ev.key() in self._KEYS or (not mods and ev.text() and ev.text().isprintable()):
+                ev.accept()                      # the list's keys, not the window's shortcuts
+                return True
+        return super().event(ev)
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        rows = self.list
+        if k == Qt.Key.Key_Up and e.modifiers() & Qt.KeyboardModifier.AltModifier:
+            self.close_menu()
+        elif k in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            rows.move_active(-1 if k == Qt.Key.Key_Up else +1)
+        elif k in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            rows.move_active(-1 if k == Qt.Key.Key_PageUp else +1, page=True)
+        elif k in (Qt.Key.Key_Home, Qt.Key.Key_End):
+            rows.jump("first" if k == Qt.Key.Key_Home else "last")
+        elif k in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            if rows.active >= 0 and rows.rows[rows.active][1]:
+                self.choose(rows.active)
+        elif k in (Qt.Key.Key_Escape, Qt.Key.Key_Tab, Qt.Key.Key_Backtab, Qt.Key.Key_F4):
+            self.close_menu()
+        elif e.text() and e.text().isprintable() and not e.text().isspace():
+            rows.type_ahead(e.text())
+        else:
+            super().keyPressEvent(e)
+        e.accept()
+
+
 # ---------------------------------------------------------------------
 # The canvas: the picture edge to edge, zoom, drag-to-pan, crop overlay,
 # white-balance picker. It also keeps the 'scene' the glass panels bend.
@@ -7399,6 +10048,11 @@ class Canvas(QWidget):
     pointPicked = Signal(float, float)   # fractions of the displayed image
     applyRequested = Signal()            # Enter / Esc / double-click inside the crop frame
     viewMoved = Signal()
+    maskSelected = Signal(int)           # a mask's pin was clicked
+    maskChanged = Signal(int, object)    # a mask's shape while it is dragged
+    maskCreated = Signal(object)         # a new gradient drawn on the picture (shape only)
+    strokePainted = Signal(object)       # a brush stroke, for the selected brush mask (or a new one)
+    maskDeleteRequested = Signal()       # Delete / Backspace with the mask tool
 
     HANDLE = 14.0
     MIN_CROP = 0.03
@@ -7418,18 +10072,30 @@ class Canvas(QWidget):
         self.tool = "pan"
         self._crop = (0.0, 0.0, 1.0, 1.0)
         self._aspect_k = None
-        self._drag = None                    # ("pan"|"crop"|"pick", ...)
+        self._drag = None                    # ("pan"|"crop"|"pick"|"mask"|"paint"|"draw", ...)
+        self._masks = ()                     # the open image's masks, its selected one and where they show
+        self._msel = None
+        self._vmap = None
+        self.mask_mode = "edit"              # "edit", or "new_brush" / "new_linear" / "new_radial"
+        self._brush = {"size": 0.03, "feather": 50, "erase": False}
+        self._hover_at = None                # where the brush outline is drawn
+        self._pix_cmp = None                 # the compare slider's left side (None: the picture itself)
+        self._split_on = False               # the compare slider is shown
+        self._split_at = 0.5                 # where it is: a fraction across the visible picture
+        self._split_labels = ("Preview", "Export")
         self._free = QRectF(0, 0, 100, 100)  # the part of the window not covered by panels
         self._scene = None
         self._scene_dirty = True
         self._version = 0
         self._ambient = None
-        self._ambient_cache = None
-        self.shadow_targets = lambda: []     # set by the window: [(QRectF, kind, extra)] to cast shadows
+        self._base = None                    # (key, QImage): the backdrop without the picture
+        self.shadow_targets = lambda: []     # set by the window: [(QRectF, kind, extra[, fade])] to cast shadows
+        self._shadows_drawn = None           # [(area, look)] of each glass shadow as last drawn (None: unknown)
         self._drv = SpringDriver(self._view_frame)
-        self._dz = self._drv.spring(1.0, 260, 30, 0.0002)
-        self._dx = self._drv.spring(0.5, 260, 30, 0.00005)
-        self._dy = self._drv.spring(0.5, 260, 30, 0.00005)
+        # zoom buttons, Fit and panel changes glide (quickly); the wheel, the zoom slider and dragging jump
+        self._dz = self._drv.spring(1.0, 900, 58, 0.0002)
+        self._dx = self._drv.spring(0.5, 900, 58, 0.00005)
+        self._dy = self._drv.spring(0.5, 900, 58, 0.00005)
         self._apply_cursor(None)
 
     # ----- the glass source -----
@@ -7449,7 +10115,15 @@ class Canvas(QWidget):
 
     def _invalidate(self):
         self._scene_dirty = True
+        self._shown_extent = self._photo_extent()
         self.update()
+
+    def _photo_extent(self):
+        """The part of the window the picture and its shadow cover now (QRect), or None."""
+        if self._pix is None:
+            return None
+        left, top, w, h = self._image_rect()
+        return QRectF(left, top, w, h).adjusted(-72.0, -72.0, 72.0, 100.0).toAlignedRect()
 
     def _dpr(self):
         try:
@@ -7458,46 +10132,71 @@ class Canvas(QWidget):
             return 1.0
 
     def _render_scene(self):
+        """Draw the backdrop and the picture into the scene (the image the glass reads).
+        This runs for every frame of a zoom or a drag, so it reuses one buffer and
+        copies a cached backdrop instead of painting it again."""
         dpr = self._dpr()
         W, H = max(1, self.width()), max(1, self.height())
-        img = QImage(int(math.ceil(W * dpr)), int(math.ceil(H * dpr)), QImage.Format.Format_ARGB32_Premultiplied)
-        img.setDevicePixelRatio(dpr)
-        img.fill(self.BG)
+        dw, dh = int(math.ceil(W * dpr)), int(math.ceil(H * dpr))
+        img = self._scene
+        if img is None or img.width() != dw or img.height() != dh or img.devicePixelRatio() != dpr:
+            img = QImage(dw, dh, QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
         p = QPainter(img)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        rect = None
         if self._pix is not None:
             left, top, w, h = self._image_rect()
-            if APPEARANCE.get("ambient", True) and self._ambient is not None:
-                self._paint_ambient(p, W, H, QRectF(left, top, w, h))
             rect = QRectF(left, top, w, h)
+        if rect is None or not (rect.left() <= 0 and rect.top() <= 0 and rect.right() >= W and rect.bottom() >= H):
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            p.drawImage(QPointF(0, 0), self._backdrop(dw, dh, dpr))
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        if rect is not None:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
             if w < W - 2 or h < H - 2:
                 paint_shadow(p, rect, 0.0, (24.0, 64.0, 0.0, 0.65))
                 paint_shadow(p, rect, 0.0, (4.0, 12.0, 0.0, 0.4))
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, (w / self._iw) < 3.0)
-            p.drawPixmap(rect, self._pix, QRectF(0.0, 0.0, float(self._iw), float(self._ih)))
+            geo = self._split_geometry()
+            if geo is None:
+                p.drawPixmap(rect, self._pix, QRectF(0.0, 0.0, float(self._iw), float(self._ih)))
+            else:                                # the compare slider: the preview left of it, the export right
+                sx = geo[0]
+                left_pix = self._pix_cmp if self._pix_cmp is not None else self._pix
+                p.save()
+                p.setClipRect(QRectF(left, top, max(0.0, sx - left), h))
+                p.drawPixmap(rect, left_pix, QRectF(0.0, 0.0, float(left_pix.width()), float(left_pix.height())))
+                p.restore()
+                p.save()
+                p.setClipRect(QRectF(sx, top, max(0.0, left + w - sx), h))
+                p.drawPixmap(rect, self._pix, QRectF(0.0, 0.0, float(self._iw), float(self._ih)))
+                p.restore()
         p.end()
         self._scene = img
         self._scene_dirty = False
         self._version += 1
 
-    def _paint_ambient(self, p, W, H, rect):
-        """The picture's own colours, very blurred, glowing around it (and under the glass)."""
-        key = (W, H)
-        if self._ambient_cache is None or self._ambient_cache[0] != key:
-            amb = self._ambient
-            aw, ah = amb.width(), amb.height()
-            s = max(W / float(aw), H / float(ah)) * 1.15
-            tw, th = aw * s, ah * s
-            pix = QImage(W, H, QImage.Format.Format_ARGB32_Premultiplied)
-            pix.fill(Qt.GlobalColor.transparent)
-            q = QPainter(pix)
-            q.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            q.setOpacity(0.5)
-            q.drawImage(QRectF((W - tw) / 2.0, (H - th) / 2.0, tw, th), amb)
-            q.end()
-            self._ambient_cache = (key, pix)
-        p.drawImage(QPointF(0, 0), self._ambient_cache[1])
+    def _backdrop(self, dw, dh, dpr):
+        """The dark ground and, with a picture shown, the picture's own colours,
+        very blurred, glowing around it (and under the glass). Cached per size."""
+        amb = self._ambient if (self._pix is not None and APPEARANCE.get("ambient", True)) else None
+        key = (dw, dh, dpr, id(amb) if amb is not None else 0)
+        if self._base is None or self._base[0] != key:
+            img = QImage(dw, dh, QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(self.BG)
+            if amb is not None:
+                W, H = dw / dpr, dh / dpr
+                aw, ah = amb.width(), amb.height()
+                s = max(W / float(aw), H / float(ah)) * 1.15
+                tw, th = aw * s, ah * s
+                q = QPainter(img)
+                q.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                q.setOpacity(0.5)
+                q.drawImage(QRectF((W - tw) / 2.0, (H - th) / 2.0, tw, th), amb)
+                q.end()
+            self._base = (key, img)
+        return self._base[1]
 
     # ----- geometry (plain floats, logical pixels) -----
     def set_free_rect(self, rect, animate=True):
@@ -7568,15 +10267,28 @@ class Canvas(QWidget):
             self._view_frame()
 
     def _view_frame(self):
-        self._invalidate()
+        """The picture moved or changed size. Only where it was and where it is now is
+        repainted (the backdrop does not move), so panels it is not under keep their glass."""
+        old, new = getattr(self, "_shown_extent", None), self._photo_extent()
+        self._scene_dirty = True
+        self._shown_extent = new
+        if old is None or new is None:
+            self.update()
+        else:
+            self.update(old.united(new))
         self.viewMoved.emit()
 
     def _set_now(self):
-        """Jump the drawn view to the target (no animation), e.g. while dragging."""
+        """Jump the drawn view to the target (no animation), e.g. while dragging.
+        Nothing is redrawn when the view is already there (a click to start a drag)."""
+        moved = self._drv.running()
         self._drv.stop()
-        for s in (self._dz, self._dx, self._dy):
-            s.snap((self._zoom, self._cx, self._cy)[(self._dz, self._dx, self._dy).index(s)])
-        self._view_frame()
+        for s, value in zip((self._dz, self._dx, self._dy), (self._zoom, self._cx, self._cy)):
+            if s.x != value or s.v != 0.0:
+                moved = True
+            s.snap(value)
+        if moved:
+            self._view_frame()
 
     # ----- public API -----
     def has_image(self):
@@ -7585,18 +10297,32 @@ class Canvas(QWidget):
     def clear(self):
         self._pix = None
         self._ambient = None
-        self._ambient_cache = None
+        self._base = None
         self._invalidate()
 
-    def set_image(self, arr, full_w, full_h):
+    def set_image(self, arr, full_w, full_h, compare=None):
         """Show `arr` (uint8 RGB). full_w x full_h is the size this picture has at
-        full resolution, so zoom percentages stay true at any preview resolution."""
+        full resolution, so zoom percentages stay true at any preview resolution.
+        The same picture at another size (the export preview's pixels and the
+        preview's, say) keeps the view: same place, same size on screen.
+        compare: the compare slider's left side, the same picture (None: `arr`)."""
         first = self._pix is None
         self._pix = array_to_pixmap(arr)
+        self._pix_cmp = array_to_pixmap(compare) if compare is not None else None
         self._ih, self._iw = int(arr.shape[0]), int(arr.shape[1])
-        resized = (int(full_w), int(full_h)) != (self._fw, self._fh)
-        self._fw, self._fh = max(1, int(full_w)), max(1, int(full_h))
+        fw, fh = max(1, int(full_w)), max(1, int(full_h))
+        resized = (fw, fh) != (self._fw, self._fh)
+        if resized and not first and not self._fit and abs(fw / fh - self._fw / self._fh) <= 0.01 * self._fw / self._fh:
+            self._zoom = min(self._zoom * self._fw / fw, 16.0)   # the same size on screen, the same part shown
+            resized = False
+            self._fw, self._fh = fw, fh
+            self._zoom = max(self._zoom, min(self._fit_zoom(), 1.0))
+            self.zoomChanged.emit(self._zoom * 100.0)
+            for spring, value in zip((self._dz, self._dx, self._dy), (self._zoom, self._cx, self._cy)):
+                spring.snap(value)
+        self._fw, self._fh = fw, fh
         self._make_ambient(arr)
+        self._shown_extent = None                # the glow behind everything changed: repaint it all
         if self._fit or resized:
             self._fit = True
             self._zoom = self._fit_zoom()
@@ -7609,9 +10335,13 @@ class Canvas(QWidget):
         step = max(1, max(arr.shape[0], arr.shape[1]) // 96)
         small = np.ascontiguousarray(arr[::step, ::step]).astype(np.float32)
         small = gaussian_filter(small, sigma=(2.2, 2.2, 0))
+        # mostly neutral: a coloured surround shifts how the picture's own colours are judged,
+        # so the glow keeps the picture's light and only a trace of its hue
+        luma = small[..., :3] @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+        small[..., :3] = luma[..., None] + (small[..., :3] - luma[..., None]) * 0.3
         small = np.clip(small * 0.9, 0, 255).astype(np.uint8)
         self._ambient = array_to_image(small)
-        self._ambient_cache = None
+        self._base = None
 
     def set_tool(self, tool):
         self.tool = tool
@@ -7619,12 +10349,101 @@ class Canvas(QWidget):
         self._apply_cursor(None)
         self._invalidate()
 
+    # ----- the compare slider (the export preview's) -----
+    def set_compare(self, on, labels=None):
+        """Show or hide the compare slider; labels = (left side, right side)."""
+        on = bool(on)
+        labels = tuple(labels) if labels else self._split_labels
+        if on == self._split_on and labels == self._split_labels:
+            return
+        self._split_on, self._split_labels = on, labels
+        if not on and self._drag and self._drag[0] == "split":
+            self._drag = None
+        self._invalidate()
+
+    def compare_shown(self):
+        return self._split_geometry() is not None
+
+    def compare_position(self):
+        return self._split_at
+
+    def set_compare_position(self, t):
+        self._split_at = min(max(float(t), 0.0), 1.0)
+        self._invalidate()
+
+    def _split_geometry(self):
+        """(x, (left, right), (top, bottom)) of the compare slider: its line, and the part
+        of the picture it spans (what of it is in view, between the panels); or None."""
+        if not self._split_on or self._pix is None or self.tool in ("crop", "mask"):
+            return None
+        left, top, w, h = self._image_rect()
+        f = self._free
+        a, b = max(left, f.left()), min(left + w, f.right())
+        t, btm = max(top, f.top()), min(top + h, f.bottom())
+        if b - a < 2.0 or btm - t < 2.0:
+            return None
+        return a + self._split_at * (b - a), (a, b), (t, btm)
+
+    def _split_hit(self, x, y):
+        geo = self._split_geometry()
+        if geo is None:
+            return False
+        sx, _span, (t, btm) = geo
+        cy = 0.5 * (t + btm)
+        return (abs(x - sx) <= 8.0 and t <= y <= btm) or math.hypot(x - sx, y - cy) <= 20.0
+
+    def _paint_split(self, p):
+        geo = self._split_geometry()
+        if geo is None:
+            return
+        sx, (a, b), (t, btm) = geo
+        cy = 0.5 * (t + btm)
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(0, 0, 0, 110), 3.0))           # a dark edge keeps the line clear on white
+        p.drawLine(QPointF(sx, t), QPointF(sx, btm))
+        p.setPen(QPen(QColor(255, 255, 255, 235), 1.5))
+        p.drawLine(QPointF(sx, t), QPointF(sx, btm))
+        r = 16.0                                              # the knob, with an arrow each way
+        p.setPen(QPen(QColor(255, 255, 255, 220), 1.5))
+        p.setBrush(QColor(22, 22, 24, 215))
+        p.drawEllipse(QPointF(sx, cy), r, r)
+        pen = QPen(QColor(255, 255, 255, 235), 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for d in (-1.0, 1.0):
+            tip = sx + d * 9.0
+            p.drawPolyline(QPolygonF([QPointF(tip - d * 4.0, cy - 4.5), QPointF(tip, cy), QPointF(tip - d * 4.0, cy + 4.5)]))
+        font = QFont(self.font())                            # which side is which, at the top
+        font.setPixelSize(12)
+        font.setWeight(QFont.Weight.Medium)
+        p.setFont(font)
+        fm = QFontMetricsF(font)
+        for text, right_side in zip(self._split_labels, (False, True)):
+            tw = fm.horizontalAdvance(text) + 16.0
+            room = (b - sx) if right_side else (sx - a)
+            if room < tw + 16.0:
+                continue
+            x = sx + 8.0 if right_side else sx - 8.0 - tw
+            pill = QRectF(x, t + 8.0, tw, 22.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(22, 22, 24, 190))
+            p.drawRoundedRect(pill, rad(11.0), rad(11.0))
+            p.setPen(QColor(255, 255, 255, 235))
+            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
+        p.restore()
+
     def set_crop(self, crop):
         self._crop = tuple(float(v) for v in crop)
         self.update()
 
     def crop(self):
         return self._crop
+
+    def dragging_crop(self):
+        return bool(self._drag) and self._drag[0] == "crop"
 
     def set_aspect(self, k):
         """k = (crop height / frame height) / (crop width / frame width), or None for free."""
@@ -7685,23 +10504,66 @@ class Canvas(QWidget):
         if self._scene_dirty or self._scene is None:
             self._render_scene()
         p = QPainter(self)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)    # the scene is opaque: a plain copy
         p.drawImage(QPointF(0, 0), self._scene)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        for rect, kind, extra in self.shadow_targets():
-            spec = GLASS_KINDS[kind]
-            shadow = spec["shadow"]
-            if extra:
-                shadow = (34.0, 60.0, -20.0, 0.7)
-            paint_shadow(p, rect, spec["r"], shadow)
+        clip = event.region()
+        shadows = self._shadows_now()
+        for (area, (rect, shadow, r, fade)) in shadows:
+            if clip.intersects(area) and fade > 0.0:      # only those this repaint reaches
+                p.setOpacity(min(1.0, fade))              # (a fading shadow is the same picture, fainter:
+                paint_shadow(p, QRectF(*rect), r, shadow)  # no new blur for every step of the fade)
+        p.setOpacity(1.0)
+        if clip.rectCount() == 1 and clip.boundingRect().contains(self.rect()):
+            self._shadows_drawn = shadows
         if self._pix is not None and self.tool == "crop":
             left, top, w, h = self._image_rect()
             self._paint_crop(p, left, top, w, h)
+        if self._pix is not None and self.tool == "mask" and self._vmap is not None:
+            self._paint_masks(p)
+        self._paint_split(p)
         p.end()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._ambient_cache = None
         self._invalidate()
+
+    @staticmethod
+    def _shadow_spec(target):
+        """(rect, kind, shadow, radius, fade) of a shadow_targets() entry."""
+        rect, kind, extra = target[:3]
+        fade = max(0.0, float(target[3])) if len(target) > 3 else 1.0
+        spec = GLASS_KINDS[kind]
+        shadow = (34.0, 60.0, -20.0, 0.7) if extra else spec["shadow"]
+        return rect, kind, shadow, spec["r"], round(fade, 3)
+
+    def _shadows_now(self):
+        out = []
+        for target in self.shadow_targets():
+            rect, _kind, shadow, r, fade = self._shadow_spec(target)
+            out.append((shadow_area(rect, shadow), (QRectF(rect).getRect(), shadow, r, fade)))
+        return out
+
+    def refresh_shadows(self):
+        """A glass surface moved: repaint where its shadow was and where it is now, and
+        nothing else (moving a widget repaints the place it left, but not its shadow,
+        which reaches well beyond it, so a gliding scope used to leave a trail of
+        shadows; and repainting every shadow made the panels redraw on every step)."""
+        now = self._shadows_now()
+        before = self._shadows_drawn
+        region = QRegion()
+        if before is None or len(before) != len(now):
+            for area, _look in (before or []) + now:
+                region += area
+        else:
+            for (a0, look0), (a1, look1) in zip(before, now):
+                if look0 != look1:
+                    region += a0
+                    region += a1
+        self._shadows_drawn = now
+        if not region.isEmpty():
+            self.update(region)
 
     def _crop_rect_px(self):
         left, top, w, h = self._image_rect()
@@ -7738,6 +10600,352 @@ class Canvas(QWidget):
         p.drawLine(QPointF(cx0, my - n / 2.0), QPointF(cx0, my + n / 2.0))
         p.drawLine(QPointF(cx1, my - n / 2.0), QPointF(cx1, my + n / 2.0))
 
+
+    # ----- masks (v21.0.11) -----
+    # Masks live on the sensor frame (see ViewMap); everything here is worked out in
+    # sensor pixels, where lengths and angles are the same as on screen, then drawn.
+    PIN = 6.5
+
+    def set_masks(self, masks, sel, vmap, mode, brush):
+        """What the mask tool shows: the masks, the selected one (index or None),
+        where the picture lies on the sensor (ViewMap), the mode and the brush."""
+        self._masks, self._msel, self._vmap = tuple(masks), sel, vmap
+        self.mask_mode, self._brush = mode, dict(brush)
+        if self.tool == "mask":
+            if not (self._drag and self._drag[0] in ("mask", "paint", "draw")):
+                self._apply_cursor(None)
+            self.update()
+
+    def _brush_on(self):
+        sel = self._msel
+        return self.mask_mode == "new_brush" or (
+            self.mask_mode == "edit" and sel is not None and sel < len(self._masks)
+            and self._masks[sel]["kind"] == "brush")
+
+    def _w2s(self, x, y):
+        """Widget point -> sensor pixels."""
+        left, top, w, h = self._image_rect()
+        s, t = self._vmap.to_sensor((x - left) / w, (y - top) / h)
+        return s * self._vmap.sw, t * self._vmap.sh
+
+    def _s2w(self, X, Y):
+        left, top, w, h = self._image_rect()
+        u, v = self._vmap.to_view(X / self._vmap.sw, Y / self._vmap.sh)
+        return left + u * w, top + v * h
+
+    def _scale(self):
+        """Widget pixels per sensor pixel."""
+        return self._vmap.view_scale(self._image_rect()[2])
+
+    def _brush_radius(self):
+        return self._brush["size"] * self._vmap.long * self._scale()
+
+    def _shape(self, m):
+        """A mask's shape in sensor pixels."""
+        vm = self._vmap
+        if m["kind"] == "linear":
+            return (m["a"][0] * vm.sw, m["a"][1] * vm.sh), (m["b"][0] * vm.sw, m["b"][1] * vm.sh)
+        if m["kind"] == "radial":
+            a = math.radians(m["angle"])
+            return ((m["c"][0] * vm.sw, m["c"][1] * vm.sh), m["rx"] * vm.long, m["ry"] * vm.long,
+                    (math.cos(a), math.sin(a)), (-math.sin(a), math.cos(a)))
+        return None
+
+    def _pin(self, m):
+        """Where a mask's pin sits (sensor pixels), or None (a brush mask not painted yet)."""
+        if m["kind"] == "linear":
+            (ax, ay), (bx, by) = self._shape(m)
+            return 0.5 * (ax + bx), 0.5 * (ay + by)
+        if m["kind"] == "radial":
+            return self._shape(m)[0]
+        for st in m["strokes"]:
+            if not st["erase"] and st["pts"]:
+                return st["pts"][0][0] * self._vmap.sw, st["pts"][0][1] * self._vmap.sh
+        return None
+
+    def _linear_lines(self, a, b):
+        """The three lines of a linear gradient (where it is full, its middle, where it ends)
+        as widget segments, long enough to cross the whole picture."""
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        n = math.hypot(dx, dy) or 1.0
+        px, py = -dy / n * self._vmap.long * 3.0, dx / n * self._vmap.long * 3.0
+        out = []
+        for t in (0.0, 0.5, 1.0):
+            cx, cy = a[0] + dx * t, a[1] + dy * t
+            out.append((self._s2w(cx - px, cy - py), self._s2w(cx + px, cy + py)))
+        return out
+
+    def _ellipse_points(self, c, rx, ry, ax, ay, k=1.0, n=72):
+        pts = []
+        for i in range(n):
+            t = 2.0 * math.pi * i / n
+            ex, ey = math.cos(t) * rx * k, math.sin(t) * ry * k
+            pts.append(QPointF(*self._s2w(c[0] + ex * ax[0] + ey * ay[0], c[1] + ex * ax[1] + ey * ay[1])))
+        return pts
+
+    def _radial_handles(self, m):
+        c, rx, ry, ax, ay = self._shape(m)
+        return {"rx+": (c[0] + rx * ax[0], c[1] + rx * ax[1]), "rx-": (c[0] - rx * ax[0], c[1] - rx * ax[1]),
+                "ry+": (c[0] + ry * ay[0], c[1] + ry * ay[1]), "ry-": (c[0] - ry * ay[0], c[1] - ry * ay[1])}
+
+    @staticmethod
+    def _seg_dist(x, y, p0, p1):
+        (x0, y0), (x1, y1) = p0, p1
+        dx, dy = x1 - x0, y1 - y0
+        n = dx * dx + dy * dy
+        t = 0.0 if n < 1e-9 else min(1.0, max(0.0, ((x - x0) * dx + (y - y0) * dy) / n))
+        return math.hypot(x - (x0 + t * dx), y - (y0 + t * dy))
+
+    def _mask_hit(self, x, y):
+        """What the pointer is over: (part, index). Parts of the selected mask first:
+        'move', 'a', 'b', 'turn' (linear), 'move', 'rx+' ... 'ry-', 'edge' (radial);
+        then any mask's pin ('pin'). None over nothing."""
+        r = self.PIN + 4.0
+        sel = self._msel
+        if self.mask_mode == "edit" and sel is not None and sel < len(self._masks):
+            m = self._masks[sel]
+            pin = self._pin(m)
+            if pin is not None and math.hypot(*(q - w for q, w in zip((x, y), self._s2w(*pin)))) <= r:
+                return ("move", sel)
+            if m["kind"] == "linear":
+                lines = self._linear_lines(*self._shape(m))
+                for part, seg in zip(("a", "turn", "b"), lines):
+                    if self._seg_dist(x, y, *seg) <= 5.0:
+                        return (part, sel)
+            elif m["kind"] == "radial":
+                for part, pt in self._radial_handles(m).items():
+                    if math.hypot(x - self._s2w(*pt)[0], y - self._s2w(*pt)[1]) <= r:
+                        return (part, sel)
+                c, rx, ry, ax, ay = self._shape(m)
+                X, Y = self._w2s(x, y)
+                u = ((X - c[0]) * ax[0] + (Y - c[1]) * ax[1]) / max(rx, 1e-6)
+                v = ((X - c[0]) * ay[0] + (Y - c[1]) * ay[1]) / max(ry, 1e-6)
+                d = math.hypot(u, v)
+                if abs(d - 1.0) * min(rx, ry) * self._scale() <= 6.0:
+                    return ("edge", sel)
+                if d < 1.0 and not self._brush_on():
+                    return ("move", sel)
+        for i, m in enumerate(self._masks):
+            pin = self._pin(m)
+            if i != sel and pin is not None:
+                px, py = self._s2w(*pin)
+                if math.hypot(x - px, y - py) <= r:
+                    return ("pin", i)
+        return None
+
+    def _dragged_mask(self, drag, x, y):
+        """The selected mask's new shape for a drag of one of its parts to (x, y)."""
+        _, part, i, sx, sy, m = drag
+        vm = self._vmap
+        X0, Y0 = self._w2s(sx, sy)
+        X, Y = self._w2s(x, y)
+        dX, dY = X - X0, Y - Y0
+        out = dict(m)
+        if m["kind"] == "linear":
+            a, b = self._shape(m)
+            ux, uy = b[0] - a[0], b[1] - a[1]
+            n = math.hypot(ux, uy) or 1.0
+            ux, uy = ux / n, uy / n
+            if part == "move":
+                a, b = (a[0] + dX, a[1] + dY), (b[0] + dX, b[1] + dY)
+            elif part in ("a", "b"):                    # an outer line slides along the gradient
+                d = dX * ux + dY * uy
+                if part == "a":
+                    d = min(d, n - 2.0)
+                    a = (a[0] + d * ux, a[1] + d * uy)
+                else:
+                    d = max(d, 2.0 - n)
+                    b = (b[0] + d * ux, b[1] + d * uy)
+            elif part == "turn":                        # the middle line turns it about its middle
+                mx, my = 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])
+                t = math.atan2(Y - my, X - mx) - math.atan2(Y0 - my, X0 - mx)
+                ct, st = math.cos(t), math.sin(t)
+                a = (mx + (a[0] - mx) * ct - (a[1] - my) * st, my + (a[0] - mx) * st + (a[1] - my) * ct)
+                b = (mx + (b[0] - mx) * ct - (b[1] - my) * st, my + (b[0] - mx) * st + (b[1] - my) * ct)
+            out["a"], out["b"] = list(vm.from_sensor_px(*a)), list(vm.from_sensor_px(*b))
+        elif m["kind"] == "radial":
+            c, rx, ry, ax, ay = self._shape(m)
+            if part == "move":
+                out["c"] = list(vm.from_sensor_px(c[0] + dX, c[1] + dY))
+            elif part in ("rx+", "rx-", "ry+", "ry-"):
+                axis = ax if part[1] == "x" else ay
+                r = abs((X - c[0]) * axis[0] + (Y - c[1]) * axis[1])
+                out["r" + part[1]] = min(max(r / vm.long, 0.002), 4.0)
+            elif part == "edge":
+                t = math.atan2(Y - c[1], X - c[0]) - math.atan2(Y0 - c[1], X0 - c[0])
+                out["angle"] = (m["angle"] + math.degrees(t)) % 360.0
+        return out
+
+    def _drawn_mask(self, kind, sx, sy, x, y):
+        """A gradient drawn from (sx, sy) to (x, y). A click with no drag gives a medium one."""
+        vm = self._vmap
+        if math.hypot(x - sx, y - sy) < 4.0:
+            if kind == "linear":
+                a, b = self._w2s(sx, sy - 60.0), self._w2s(sx, sy + 60.0)
+            else:
+                c = self._w2s(sx, sy)
+                r = 90.0 / self._scale() / vm.long
+                return new_mask("radial", "", c=list(vm.from_sensor_px(*c)), rx=r, ry=r, angle=0.0)
+        else:
+            a, b = self._w2s(sx, sy), self._w2s(x, y)
+        if kind == "linear":
+            return new_mask("linear", "", a=list(vm.from_sensor_px(*a)), b=list(vm.from_sensor_px(*b)))
+        c = self._w2s(sx, sy)
+        ex = self._w2s(sx + 1.0, sy)                  # the screen's across, on the sensor
+        angle = math.degrees(math.atan2(ex[1] - c[1], ex[0] - c[0]))
+        k = 1.0 / self._scale() / vm.long
+        return new_mask("radial", "", c=list(vm.from_sensor_px(*c)), rx=max(abs(x - sx), 4.0) * k,
+                        ry=max(abs(y - sy), 4.0) * k, angle=angle % 360.0)
+
+    def _paint_masks(self, p):
+        p.save()
+        left, top, w, h = self._image_rect()
+        p.setClipRect(QRectF(left, top, w, h))
+        drag = self._drag
+        sel = self._msel
+        shown = list(self._masks)
+        if drag and drag[0] == "draw":
+            shown.append(self._drawn_mask(drag[1], drag[2], drag[3], drag[4], drag[5]))
+            sel = len(shown) - 1
+        outline = QPen(black(0.45), 3.2)
+        outline.setCapStyle(Qt.PenCapStyle.RoundCap)
+        if sel is not None and sel < len(shown) and self.mask_mode in ("edit", "new_linear", "new_radial"):
+            m = shown[sel]
+            if m["kind"] == "linear":
+                for i, (p0, p1) in enumerate(self._linear_lines(*self._shape(m))):
+                    pen = QPen(white(0.95 if i != 1 else 0.7), 1.4 if i != 1 else 1.0)
+                    if i == 1:
+                        pen.setStyle(Qt.PenStyle.DashLine)
+                    for pn in (outline, pen):
+                        p.setPen(pn)
+                        p.drawLine(QPointF(*p0), QPointF(*p1))
+            elif m["kind"] == "radial":
+                c, rx, ry, ax, ay = self._shape(m)
+                outer = QPolygonF(self._ellipse_points(c, rx, ry, ax, ay))
+                for pn in (outline, QPen(white(0.95), 1.4)):
+                    p.setPen(pn)
+                    p.drawPolygon(outer)
+                f = m["feather"] / 100.0
+                if 0.02 < f < 0.98:
+                    pen = QPen(white(0.7), 1.0)
+                    pen.setStyle(Qt.PenStyle.DashLine)
+                    p.setPen(pen)
+                    p.drawPolygon(QPolygonF(self._ellipse_points(c, rx, ry, ax, ay, 1.0 - f)))
+                p.setPen(QPen(black(0.5), 1.0))
+                p.setBrush(QColor(255, 255, 255))
+                for pt in self._radial_handles(m).values():
+                    p.drawEllipse(QPointF(*self._s2w(*pt)), 4.0, 4.0)
+        p.setClipping(False)
+        for i, m in enumerate(shown):                 # the pins: the selected one filled with the accent
+            pin = self._pin(m)
+            if pin is None:
+                continue
+            at = QPointF(*self._s2w(*pin))
+            if not QRectF(left, top, w, h).adjusted(-2, -2, 2, 2).contains(at):
+                continue
+            on = m.get("on", True)
+            p.setPen(QPen(black(0.55), 1.0))
+            p.setBrush(black(0.35))
+            p.drawEllipse(at, self.PIN + 1.5, self.PIN + 1.5)
+            p.setPen(QPen(QColor(255, 255, 255, 240 if on else 150), 1.6))
+            p.setBrush(accent() if i == sel else (white(0.3) if on else Qt.BrushStyle.NoBrush))
+            p.drawEllipse(at, self.PIN, self.PIN)
+        if drag and drag[0] == "paint" and len(drag[1]["pts"]):
+            r = self._brush_radius()
+            path = QPainterPath(QPointF(*self._s2w(drag[1]["pts"][0][0] * self._vmap.sw,
+                                                   drag[1]["pts"][0][1] * self._vmap.sh)))
+            for q in drag[1]["pts"][1:]:
+                path.lineTo(QPointF(*self._s2w(q[0] * self._vmap.sw, q[1] * self._vmap.sh)))
+            if len(drag[1]["pts"]) == 1:
+                path.lineTo(path.currentPosition() + QPointF(0.01, 0.0))
+            pen = QPen(QColor(0, 0, 0, 90) if drag[1]["erase"] else QColor(*MASK_OVERLAY, 110), 2.0 * r)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setClipRect(QRectF(left, top, w, h))
+            p.strokePath(path, pen)
+            p.setClipping(False)
+        if self._hover_at is not None and self._brush_on():
+            r = self._brush_radius()
+            inner = r * (1.0 - self._brush["feather"] / 100.0)
+            at = QPointF(*self._hover_at)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for rad, style in ((r, Qt.PenStyle.SolidLine), (inner, Qt.PenStyle.DashLine)):
+                if rad < 1.5:
+                    continue
+                p.setPen(QPen(black(0.5), 2.6))
+                p.drawEllipse(at, rad, rad)
+                pen = QPen(white(0.9), 1.1)
+                pen.setStyle(style)
+                p.setPen(pen)
+                p.drawEllipse(at, rad, rad)
+        p.restore()
+
+    def _brush_area(self, at):
+        if at is None:
+            return QRect()
+        r = int(self._brush_radius()) + 6
+        return QRect(int(at[0]) - r, int(at[1]) - r, 2 * r, 2 * r)
+
+    def _mask_press(self, x, y, event):
+        """Left button with the mask tool. True when it was used (else it pans)."""
+        vm = self._vmap
+        if vm is None:
+            return False
+        mode = self.mask_mode
+        if mode in ("new_linear", "new_radial"):
+            self._drag = ("draw", mode[4:], x, y, x, y)
+            return True
+        hit = self._mask_hit(x, y)
+        if hit is not None and hit[0] == "pin":
+            self.maskSelected.emit(hit[1])
+            return True
+        if hit is not None and not self._brush_on():
+            self._drag = ("mask", hit[0], hit[1], x, y, self._masks[hit[1]])
+            return True
+        if self._brush_on():
+            left, top, w, h = self._image_rect()
+            if not (left <= x <= left + w and top <= y <= top + h):
+                return False
+            erase = bool(self._brush["erase"]) or bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+            st = {"pts": [list(vm.from_sensor_px(*self._w2s(x, y)))], "size": self._brush["size"],
+                  "feather": self._brush["feather"], "erase": erase}
+            self._drag = ("paint", st)
+            self.update(self._brush_area((x, y)))
+            return True
+        if hit is not None:
+            self._drag = ("mask", hit[0], hit[1], x, y, self._masks[hit[1]])
+            return True
+        return False
+
+    def _mask_move(self, x, y):
+        drag = self._drag
+        if drag[0] == "mask":
+            self.maskChanged.emit(drag[2], self._dragged_mask(drag, x, y))
+        elif drag[0] == "draw":
+            self._drag = drag[:4] + (x, y)
+            self.update()
+        elif drag[0] == "paint":
+            st = drag[1]
+            vm = self._vmap
+            X, Y = self._w2s(x, y)
+            lx, ly = st["pts"][-1][0] * vm.sw, st["pts"][-1][1] * vm.sh
+            r = st["size"] * vm.long
+            if math.hypot(X - lx, Y - ly) >= max(1.0, 0.15 * r) and len(st["pts"]) < 20000:
+                st["pts"].append(list(vm.from_sensor_px(X, Y)))
+            old, self._hover_at = self._hover_at, (x, y)
+            self.update()
+
+    def _mask_release(self, drag, x, y):
+        if drag[0] == "draw":
+            m = self._drawn_mask(drag[1], drag[2], drag[3], x, y)
+            self.update()
+            self.maskCreated.emit(m)
+        elif drag[0] == "paint":
+            self.update()
+            self.strokePainted.emit(drag[1])
+        elif drag[0] == "mask" and (x, y) != (drag[3], drag[4]):
+            self.maskChanged.emit(drag[2], self._dragged_mask(drag, x, y))
+
     # ----- mouse -----
     def _hit(self, x, y):
         """Which part of the crop frame is under the pointer: a handle name, 'move' or None."""
@@ -7760,8 +10968,17 @@ class Canvas(QWidget):
         shape = Qt.CursorShape.OpenHandCursor if self._pix is not None else Qt.CursorShape.ArrowCursor
         if self._drag and self._drag[0] == "pan":
             shape = Qt.CursorShape.ClosedHandCursor
+        elif (self._drag and self._drag[0] == "split") or hit == "split":
+            shape = Qt.CursorShape.SizeHorCursor
         elif self.tool == "pick" and self._pix is not None:
             shape = Qt.CursorShape.CrossCursor
+        elif self.tool == "mask" and self._pix is not None and self._vmap is not None:
+            if self._drag and self._drag[0] == "mask":
+                shape = Qt.CursorShape.ClosedHandCursor
+            elif hit:
+                shape = Qt.CursorShape.PointingHandCursor
+            elif self.mask_mode != "edit" or self._brush_on():
+                shape = Qt.CursorShape.CrossCursor
         elif self.tool == "crop" and hit:
             shape = {"move": Qt.CursorShape.SizeAllCursor,
                      "l": Qt.CursorShape.SizeHorCursor, "r": Qt.CursorShape.SizeHorCursor,
@@ -7777,6 +10994,10 @@ class Canvas(QWidget):
         pos = event.position()
         x, y = pos.x(), pos.y()
         button = event.button()
+        if button == Qt.MouseButton.LeftButton and self._split_hit(x, y):
+            self._drag = ("split",)
+            self._apply_cursor(None)
+            return
         if button == Qt.MouseButton.LeftButton and self.tool == "crop":
             hit = self._hit(x, y)
             if hit:
@@ -7784,6 +11005,9 @@ class Canvas(QWidget):
                 return
         if button == Qt.MouseButton.LeftButton and self.tool == "pick":
             self._drag = ("pick", x, y)
+            return
+        if button == Qt.MouseButton.LeftButton and self.tool == "mask" and self._mask_press(x, y, event):
+            self._apply_cursor(None)
             return
         if button in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             self._set_now()
@@ -7793,9 +11017,26 @@ class Canvas(QWidget):
     def mouseMoveEvent(self, event):
         pos = event.position()
         x, y = pos.x(), pos.y()
+        if self.tool == "mask" and self._pix is not None and self._vmap is not None \
+                and (not self._drag or self._drag[0] == "pan"):
+            old, self._hover_at = self._hover_at, (x, y)
+            if self._brush_on():
+                self.update(self._brush_area(old).united(self._brush_area(self._hover_at)))
         if not self._drag:
             if self._pix is not None:
-                self._apply_cursor(self._hit(x, y) if self.tool == "crop" else None)
+                hit = self._hit(x, y) if self.tool == "crop" else (
+                    self._mask_hit(x, y) if self.tool == "mask" and self._vmap is not None else (
+                        "split" if self._split_hit(x, y) else None))
+                self._apply_cursor(hit)
+            return
+        if self._drag[0] == "split":
+            geo = self._split_geometry()
+            if geo is not None:
+                a, b = geo[1]
+                self.set_compare_position((x - a) / (b - a))
+            return
+        if self._drag[0] in ("mask", "draw", "paint"):
+            self._mask_move(x, y)
             return
         left, top, w, h = self._image_rect()
         if self._drag[0] == "pan":
@@ -7834,8 +11075,15 @@ class Canvas(QWidget):
             return
         pos = event.position()
         x, y = pos.x(), pos.y()
+        if drag[0] == "split":
+            self._apply_cursor("split" if self._split_hit(x, y) else None)
+            return
         if drag[0] == "crop":
             self.cropFinished.emit()
+        elif drag[0] in ("mask", "draw", "paint"):
+            self._mask_release(drag, x, y)
+            self._apply_cursor(self._mask_hit(x, y) if self._vmap is not None else None)
+            return
         elif drag[0] == "pick" and abs(x - drag[1]) < 5 and abs(y - drag[2]) < 5:
             left, top, w, h = self._image_rect()
             u, v = (x - left) / w, (y - top) / h
@@ -7844,9 +11092,17 @@ class Canvas(QWidget):
         self._apply_cursor(self._hit(x, y) if self.tool == "crop" else None)
 
     def mouseDoubleClickEvent(self, event):
-        if self._pix is None or self.tool == "pick":
+        if self._pix is None or self.tool == "pick" or (self.tool == "mask" and (
+                self.mask_mode != "edit" or self._brush_on() or self._mask_hit(event.position().x(),
+                                                                               event.position().y()))):
+            if self.tool == "mask":                # a double click is two clicks: let the second one act
+                self.mousePressEvent(event)
             return
         pos = event.position()
+        if self._split_hit(pos.x(), pos.y()):          # the compare slider: back to the middle
+            self._drag = None
+            self.set_compare_position(0.5)
+            return
         if self.tool == "crop" and self._hit(pos.x(), pos.y()):
             self._drag = None
             self.applyRequested.emit()
@@ -7861,16 +11117,25 @@ class Canvas(QWidget):
             return
         dy = event.angleDelta().y()
         if dy:
-            pos = event.position()
-            self.set_zoom(self._zoom * (1.2 ** (dy / 120.0)), (pos.x(), pos.y()))
+            pos = event.position()                       # each notch lands at once: no glide to wait for
+            self.set_zoom(self._zoom * (1.2 ** (dy / 120.0)), (pos.x(), pos.y()), animate=False)
         event.accept()
 
     def keyPressEvent(self, event):
         key = event.key()
-        if self.tool != "pan" and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape):
+        if self.tool == "mask" and key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and not event.modifiers():
+            self.maskDeleteRequested.emit()
+        elif self.tool != "pan" and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape):
             self.applyRequested.emit()
         else:
             super().keyPressEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_at is not None:
+            old, self._hover_at = self._hover_at, None
+            if self.tool == "mask":
+                self.update(self._brush_area(old))
+        super().leaveEvent(event)
 
 
 # ---------------------------------------------------------------------
@@ -7879,7 +11144,61 @@ class Canvas(QWidget):
 
 SCOPE_TYPES = ["Histogram", "Waveform", "RGB parade", "Vectorscope"]
 SCOPE_DEFAULTS = {"type": "Histogram", "channels": "RGB", "scale": "Linear", "bins": 256, "clip": True,
-                  "size": 100, "gain": 85, "graticule": True, "corner": "tl", "visible": True}
+                  "size": 100, "gain": 85, "graticule": True, "corner": "tl", "visible": True,
+                  # moving it: a flick carries it on to the corner it was heading for (momentum: how far,
+                  # 0..100), then it settles there (glide: how quickly, 0..100; bounce: overshoot, 0..100)
+                  "flick": True, "momentum": 50, "glide": 50, "bounce": 0}
+
+
+def scope_spring(glide, bounce):
+    """Stiffness and damping of the scope's glide into its corner. Glide 50 with no bounce
+    is the calm motion it always had (k 440, critically damped)."""
+    k = 440.0 * 4.0 ** ((float(glide) - 50.0) / 50.0)
+    zeta = 1.0 - 0.85 * max(0.0, min(100.0, float(bounce))) / 100.0
+    return k, 2.0 * zeta * math.sqrt(k)
+
+
+def flick_speed(momentum):
+    """How fast (px/s) a release has to be to count as a flick: 1500 px/s at momentum 0,
+    down to 150 at 100 (a gentle flick carries it)."""
+    m = max(0.0, min(100.0, float(momentum))) / 100.0
+    return 150.0 + (1.0 - m) * 1350.0
+
+
+def flick_target(centre, velocity, corners, area, momentum=50, flick=True):
+    """The corner a scope let go at `centre` (QPointF) while moving at `velocity`
+    ((vx, vy), px/s) settles in. corners: {corner: QPointF where its centre sits there};
+    area: the QRectF they share. A flick (fast enough for the momentum setting) goes to
+    the corner that lies most nearly in the direction it was flicked; otherwise, or with
+    flick off or momentum 0, it is the nearest corner (the quarter of the area it is in)."""
+    vx, vy = velocity
+    speed = math.hypot(vx, vy)
+    if flick and momentum > 0 and speed >= flick_speed(momentum):
+        best, best_cos = None, -2.0
+        for key, pt in corners.items():
+            dx, dy = pt.x() - centre.x(), pt.y() - centre.y()
+            d = math.hypot(dx, dy)
+            if d < 24.0:                         # (the corner it is already in has no direction)
+                continue
+            cos = (dx * vx + dy * vy) / (d * speed)
+            if cos > best_cos:
+                best, best_cos = key, cos
+        if best is not None and best_cos > 0.0:  # never back against the flick
+            return best
+    return ("t" if centre.y() < area.center().y() else "b") + ("l" if centre.x() < area.center().x() else "r")
+
+
+def glide_velocity(velocity, centre, target, k):
+    """The release velocity carried into the glide: its part toward the target, no more
+    than the glide can stop without overshooting (so a short flick does not leave the window)."""
+    dx, dy = target.x() - centre.x(), target.y() - centre.y()
+    d = math.hypot(dx, dy)
+    if d < 1.0:
+        return 0.0, 0.0
+    ux, uy = dx / d, dy / d
+    along = velocity[0] * ux + velocity[1] * uy
+    along = max(0.0, min(along, 0.9 * math.sqrt(k) * d))
+    return along * ux, along * uy
 
 
 def scope_sample(img8, target=200_000):
@@ -7892,13 +11211,27 @@ def scope_sample(img8, target=200_000):
 
 def scope_histogram(sample):
     px = sample.reshape(-1, 3)
-    rgb = [np.bincount(px[:, c], minlength=256)[:256].astype(np.float64) for c in range(3)]
-    luma = (px[:, 0] * 0.2126 + px[:, 1] * 0.7152 + px[:, 2] * 0.0722 + 0.5).astype(np.int64)
+    r, g, b = px[:, 0], px[:, 1], px[:, 2]
+    rgb = [np.bincount(ch, minlength=256)[:256].astype(np.float64) for ch in (r, g, b)]
+    luma = (r * 0.2126 + g * 0.7152 + b * 0.0722 + 0.5).astype(np.int64)
     lum = np.bincount(np.clip(luma, 0, 255), minlength=256)[:256].astype(np.float64)
     n = float(max(1, px.shape[0]))
-    clip_lo = float((px <= 0).all(axis=1).sum()) / n
-    clip_hi = float((px >= 255).any(axis=1).sum()) / n
+    clip_lo = float(np.count_nonzero((r == 0) & (g == 0) & (b == 0))) / n      # (all/any over axis 1
+    clip_hi = float(np.count_nonzero((r == 255) | (g == 255) | (b == 255))) / n  # is several times slower)
     return {"r": rgb[0], "g": rgb[1], "b": rgb[2], "l": lum, "clip_lo": clip_lo, "clip_hi": clip_hi}
+
+
+def scope_data(img8, kind):
+    """What the scope shows for a picture, worked out on a render thread so the window
+    only has to draw it. kind = (scope type, gain %), or None when the scope is hidden."""
+    if kind is None or img8 is None:
+        return None
+    sample = scope_sample(img8)
+    if sample is None:
+        return None
+    t, gain = kind
+    pic = scope_image(sample, t, float(gain) / 100.0) if t != "Histogram" else None
+    return {"sample": sample, "hist": scope_histogram(sample), "kind": (t, int(gain)), "img": pic}
 
 
 def _wave_counts(values, cols, ncols, rows=128):
@@ -7988,7 +11321,10 @@ class ScopeHud(GlassMixin, QWidget):
         self._drv = SpringDriver(self._frame, on_step=self._step)
         self._x = self._drv.spring(0.0, 220, 18, 0.2)
         self._y = self._drv.spring(0.0, 220, 18, 0.2)
+        self._tune_glide()
+        self._trail = collections.deque(maxlen=12)        # (time, global x, global y) while dragged
         self._sk = self._drv.spring(0.0, 300, 14, 0.02)
+        self._appear = self._drv.spring(1.0, 300, 26, 0.004)
         self._resize_to_fit()
 
     # ----- size -----
@@ -8012,8 +11348,30 @@ class ScopeHud(GlassMixin, QWidget):
         """The glass body in parent coordinates (for its shadow)."""
         return QRectF(self.geometry()).adjusted(self.M, self.M, -self.M, -self.M)
 
+    def _tune_glide(self):
+        k, c = scope_spring(self.opts.get("glide", 50), self.opts.get("bounce", 0))
+        for s in (self._x, self._y):
+            s.k, s.c, s.own = k, c, True
+
+    def release_velocity(self, now=None):
+        """How fast (px/s, x and y) the pointer was moving as it let go: over the last
+        80 ms of the drag, and nothing if it had come to rest first."""
+        tr = self._trail
+        if len(tr) < 2:
+            return 0.0, 0.0
+        now = time.monotonic() if now is None else now
+        t1, x1, y1 = tr[-1]
+        if now - t1 > 0.06:                      # it stopped before letting go
+            return 0.0, 0.0
+        t0, x0, y0 = next(((t, x, y) for t, x, y in tr if t1 - t <= 0.08), tr[0])
+        if t1 - t0 < 0.008:
+            t0, x0, y0 = tr[-2]
+        dt = max(0.008, t1 - t0)
+        return (x1 - x0) / dt, (y1 - y0) / dt
+
     def set_options(self, **kw):
         self.opts.update(kw)
+        self._tune_glide()
         self._img_key = None
         self._resize_to_fit()
         self._recompute()
@@ -8022,11 +11380,25 @@ class ScopeHud(GlassMixin, QWidget):
         self.update()
 
     # ----- data -----
-    def set_image(self, img8):
-        self._sample = scope_sample(img8)
-        self._img_key = None
+    def set_image(self, img8, data=None):
+        """data: what scope_data() worked out on a render thread, else it is done here."""
+        if data is not None:
+            self._sample, self._hist = data["sample"], data["hist"]
+            t, gain = data["kind"]
+            self._img = data["img"]
+            self._img_key = (t, gain, id(self._sample)) if t != "Histogram" else ("Histogram", id(self._sample))
+        else:
+            self._sample = scope_sample(img8)
+            self._hist = None
+            self._img_key = None
         self._recompute()
         self.update()
+
+    def data_kind(self):
+        """What a render thread should work out for this scope: (type, gain), or None."""
+        if not self.isVisible() and not self.opts.get("visible", True):
+            return None
+        return self.opts["type"], int(self.opts["gain"])
 
     def clip_fractions(self):
         if self._hist is None:
@@ -8038,7 +11410,7 @@ class ScopeHud(GlassMixin, QWidget):
             self._hist = None
             self._img = None
             return
-        if self._hist is None or self._img_key is None:
+        if self._hist is None:
             self._hist = scope_histogram(self._sample)
         t = self.opts["type"]
         if t != "Histogram":
@@ -8067,13 +11439,44 @@ class ScopeHud(GlassMixin, QWidget):
             self.move(target)
 
     def _frame(self):
+        moved = False
         if not self._dragging:
-            self.move(int(round(self._x.x)), int(round(self._y.x)))
+            pos = QPoint(int(round(self._x.x)), int(round(self._y.x)))
+            if pos != self.pos():
+                self.move(pos)
+                moved = True
+        a = self.appear_amount()
+        if moved or a != getattr(self, "_shadow_fade", 1.0):
+            self._shadow_fade = a
+            self._shadow_moved()
         self.update()
+
+    def _shadow_moved(self):
+        parent = self.parentWidget()
+        if parent is not None and hasattr(parent, "canvas"):
+            parent.canvas.refresh_shadows()
 
     def _step(self, dt):
         if self._wob < 1.0:
             self._wob = min(1.0, self._wob + dt / 0.7)
+
+    # ----- appearing: the live glass fades and grows in from its corner -----
+    def appear(self):
+        """Show with the glass rendering live from the first frame (a still picture
+        of the scope, moved and scaled, showed a stale backdrop and square corners)."""
+        self._appear.snap(0.0)
+        self._appear.target = 1.0
+        self.show()
+        self.raise_()
+        self._shadow_moved()
+        if motion_on():
+            self._drv.kick()
+        else:
+            self._appear.snap(1.0)
+            self.update()
+
+    def appear_amount(self):
+        return max(0.0, min(1.0, self._appear.x))
 
     # ----- mouse -----
     def mousePressEvent(self, e):
@@ -8084,6 +11487,8 @@ class ScopeHud(GlassMixin, QWidget):
             return
         self._drag = (e.globalPosition(), QPointF(self.pos()), e.globalPosition().x(), time.monotonic())
         self._dragging = False
+        self._trail.clear()
+        self._trail.append((time.monotonic(), e.globalPosition().x(), e.globalPosition().y()))
         self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
 
     def mouseMoveEvent(self, e):
@@ -8098,9 +11503,11 @@ class ScopeHud(GlassMixin, QWidget):
             self._drv.stop()
             self.raise_()
         now = time.monotonic()
+        self._trail.append((now, e.globalPosition().x(), e.globalPosition().y()))
         vx = (e.globalPosition().x() - lx) / max(0.001, (now - lt) * 1000.0)
         self._drag = (start, pos0, e.globalPosition().x(), now)
-        self._skew += (max(-12.0, min(12.0, -vx * 9.0)) - self._skew) * 0.25
+        if motion_lively():
+            self._skew += (max(-12.0, min(12.0, -vx * 9.0)) - self._skew) * 0.25
         self._sk.snap(self._skew)
         x, y = pos0.x() + d.x(), pos0.y() + d.y()
         parent = self.parentWidget()
@@ -8115,8 +11522,7 @@ class ScopeHud(GlassMixin, QWidget):
             y = band(y, -self.M + 6, parent.height() - self.height() + self.M - 6)
         self.move(int(round(x)), int(round(y)))
         self.update()
-        if parent is not None and hasattr(parent, "canvas"):
-            parent.canvas.update()
+        self._shadow_moved()
 
     def mouseReleaseEvent(self, e):
         if self._drag is None:
@@ -8129,17 +11535,27 @@ class ScopeHud(GlassMixin, QWidget):
             return
         area = self.parentWidget().hud_area() if hasattr(self.parentWidget(), "hud_area") else None
         g = self.glass_geometry()
-        if area is not None:
-            c = g.center()
-            corner = ("t" if c.y() < area.center().y() else "b") + ("l" if c.x() < area.center().x() else "r")
+        self._trail.append((time.monotonic(), e.globalPosition().x(), e.globalPosition().y()))
+        vx, vy = self.release_velocity()
+        flick = bool(self.opts.get("flick", True))
+        half = QPointF(self.width() / 2.0, self.height() / 2.0)
+        here = QPointF(self.pos()) + half
+        if area is not None and self._place is not None:     # a flick carries on to the corner it was heading for
+            corners = {k: QPointF(self._place(k)) + half for k in ("tl", "tr", "bl", "br")}
+            corner = flick_target(here, (vx, vy), corners, area, self.opts.get("momentum", 50), flick)
             if corner != self.opts["corner"]:
                 self.opts["corner"] = corner
                 self.cornerChanged.emit(corner)
         self._x.x, self._y.x = float(self.x()), float(self.y())
+        if flick and self._place is not None:    # it glides on from the flick's speed, not from rest
+            target = QPointF(self._place(self.opts["corner"])) + half
+            self._x.v, self._y.v = glide_velocity((vx, vy), here, target, self._x.k)
+        else:
+            self._x.v = self._y.v = 0.0
         self._sk.x = self._skew
         self._sk.target = 0.0
         self._skew = 0.0
-        self._wob = 0.0
+        self._wob = 0.0 if motion_lively() else 1.0
         self._drv.hold = lambda: self._wob < 1.0
         self.move_to_corner(animate=True)
         if not motion_on():
@@ -8173,6 +11589,16 @@ class ScopeHud(GlassMixin, QWidget):
                     break
         skew = self._skew if self._dragging else self._sk.x
         tr = QTransform()
+        a = self.appear_amount()
+        if a < 1.0:                              # grows out of its corner while fading in
+            o = self.opts.get("corner", "tl")
+            ox = body.left() if o[1] == "l" else body.right()
+            oy = body.top() if o[0] == "t" else body.bottom()
+            s = 0.92 + 0.08 * a
+            tr.translate(ox, oy)
+            tr.scale(s, s)
+            tr.translate(-ox, -oy)
+            p.setOpacity(a)
         tr.translate(c.x(), c.y())
         tr.shear(math.tan(math.radians(skew)), 0.0)
         tr.scale(sx, sy)
@@ -8184,16 +11610,37 @@ class ScopeHud(GlassMixin, QWidget):
             self._paint_histogram(p, plot)
         else:
             self._paint_scope(p, plot)
-        if self.hasFocus():
+        if focus_visible(self):
             p.setPen(QPen(accent(), 1.5))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPath(rounded(body.adjusted(1, 1, -1, -1), 14))
+            p.drawPath(rounded(body.adjusted(1, 1, -1, -1), rad(14.0)))
         p.end()
 
     def _paint_histogram(self, p, r):
         h = self._hist
         if h is None:
             return
+        ch = self.opts["channels"]
+        key = (r.x(), r.y(), r.width(), r.height(), int(self.opts["bins"]), ch, self.opts["scale"])
+        cached = getattr(self, "_hist_paths", None)
+        if cached is None or cached[0] is not h or cached[1] != key:
+            cached = (h, key, self._histogram_paths(h, r))         # the glass changes every frame of a drag,
+            self._hist_paths = cached                              # the curves do not: build them once
+        screened, luma = cached[2]
+        p.save()
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Screen)
+        for path, col in screened:
+            p.fillPath(path, col)
+        p.restore()
+        if luma is not None:
+            p.fillPath(luma, rgba(242, 242, 245, 0.85 if ch == "Luma" else 0.4))
+        if self.opts["clip"]:
+            for x, on, col in ((r.left() + 1, h["clip_lo"] > 0.0001, QColor("#5aa2ff")),
+                               (r.right() - 7, h["clip_hi"] > 0.0001, QColor("#ff6a5a"))):
+                p.fillPath(rounded(QRectF(x, r.top() + 1, 6, 6), rad(1.5)), col if on else white(0.2))
+
+    def _histogram_paths(self, h, r):
+        """The filled curves of the histogram in r: ([(path, colour)] screened together, luma path or None)."""
         bins = int(self.opts["bins"])
         per = 256 // bins
 
@@ -8220,29 +11667,23 @@ class ScopeHud(GlassMixin, QWidget):
 
         def path(vals):
             t = tf(vals)
-            pp = QPainterPath()
-            pp.moveTo(r.left(), r.bottom())
             bw = r.width() / bins
+            ys = r.bottom() - t * r.height() * 0.97
+            xs = r.left() + np.arange(bins + 1) * bw
+            pts = [QPointF(r.left(), r.bottom())]
             for i in range(bins):
-                y = r.bottom() - float(t[i]) * r.height() * 0.97
-                pp.lineTo(r.left() + i * bw, y)
-                pp.lineTo(r.left() + (i + 1) * bw, y)
-            pp.lineTo(r.right(), r.bottom())
+                y = float(ys[i])
+                pts.append(QPointF(float(xs[i]), y))
+                pts.append(QPointF(float(xs[i + 1]), y))
+            pts.append(QPointF(r.right(), r.bottom()))
+            pp = QPainterPath()
+            pp.addPolygon(QPolygonF(pts))
             pp.closeSubpath()
             return pp
 
-        p.save()
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Screen)
-        for c, col in (("r", rgba(229, 72, 77, 0.8)), ("g", rgba(70, 194, 106, 0.8)), ("b", rgba(74, 144, 255, 0.8))):
-            if c in sets:
-                p.fillPath(path(sets[c]), col)
-        p.restore()
-        if "l" in sets:
-            p.fillPath(path(sets["l"]), rgba(242, 242, 245, 0.85 if ch == "Luma" else 0.4))
-        if self.opts["clip"]:
-            for x, on, col in ((r.left() + 1, h["clip_lo"] > 0.0001, QColor("#5aa2ff")),
-                               (r.right() - 7, h["clip_hi"] > 0.0001, QColor("#ff6a5a"))):
-                p.fillPath(rounded(QRectF(x, r.top() + 1, 6, 6), 1.5), col if on else white(0.2))
+        screened = [(path(sets[c]), col) for c, col in (("r", rgba(229, 72, 77, 0.8)), ("g", rgba(70, 194, 106, 0.8)),
+                                                        ("b", rgba(74, 144, 255, 0.8))) if c in sets]
+        return screened, (path(sets["l"]) if "l" in sets else None)
 
     def _paint_scope(self, p, r):
         t = self.opts["type"]
@@ -8291,7 +11732,7 @@ class EmptyState(QWidget):
         t = SLabel("Drop .SRF files or folders here", "h1")
         t.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(t)
-        n = SLabel("The whole window accepts drops. Or pick them:", "note")
+        n = SLabel("Anywhere in the window works, or choose them:", "note")
         n.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(n)
         row = QHBoxLayout()
@@ -8315,7 +11756,7 @@ class EmptyState(QWidget):
         pen.setDashPattern([4.0, 3.0])
         p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(rounded(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 14))
+        p.drawPath(rounded(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), rad(14.0)))
         p.end()
 
 
@@ -8402,15 +11843,83 @@ class Toast(GlassMixin, QWidget):
         p.end()
 
 
+class TaskbarProgress:
+    """The export's progress on the app's taskbar button, through Windows' ITaskbarList3.
+    Elsewhere, or if Windows refuses, every call does nothing."""
+
+    NONE, NORMAL, ERROR = 0, 2, 4                # TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_ERROR
+
+    def __init__(self, widget):
+        self._widget = widget
+        self._this = None
+        self._failed = sys.platform != "win32"
+
+    def _iface(self):
+        if self._this is None and not self._failed:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class GUID(ctypes.Structure):
+                    _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16),
+                                ("d", ctypes.c_ubyte * 8)]
+
+                def guid(text):
+                    h = text.replace("-", "")
+                    return GUID(int(h[:8], 16), int(h[8:12], 16), int(h[12:16], 16),
+                                (ctypes.c_ubyte * 8)(*bytes.fromhex(h[16:])))
+                ole32 = ctypes.OleDLL("ole32")
+                try:
+                    ole32.CoInitialize(None)     # normally done by Qt already (then this just says so)
+                except OSError:
+                    pass
+                clsid = guid("56FDF344-FD6D-11d0-958A-006097C9A090")      # CLSID_TaskbarList
+                iid = guid("EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF")        # IID_ITaskbarList3
+                this = ctypes.c_void_p()
+                ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(this))
+                vtbl = ctypes.cast(this, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                proto = ctypes.WINFUNCTYPE
+                ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p)(vtbl[3])(this)              # HrInit
+                self._set_value = proto(ctypes.HRESULT, ctypes.c_void_p, wintypes.HWND, ctypes.c_ulonglong,
+                                        ctypes.c_ulonglong)(vtbl[9])                          # SetProgressValue
+                self._set_state = proto(ctypes.HRESULT, ctypes.c_void_p, wintypes.HWND, ctypes.c_int)(vtbl[10])
+                self._this = this
+            except Exception:
+                self._failed = True
+        return self._this
+
+    def _call(self, fn, *args):
+        this = self._iface()
+        if this is None:
+            return
+        try:
+            fn()(this, int(self._widget.winId()), *args)
+        except Exception:
+            pass
+
+    def progress(self, done, total):
+        """done of total images: a green bar on the taskbar button."""
+        self._call(lambda: self._set_state, self.NORMAL)
+        self._call(lambda: self._set_value, int(done), max(1, int(total)))
+
+    def error(self):
+        """A full red bar: the export ended with problems."""
+        self._call(lambda: self._set_state, self.ERROR)
+        self._call(lambda: self._set_value, 1, 1)
+
+    def clear(self):
+        self._call(lambda: self._set_state, self.NONE)
+
+
 class ThumbRail(QWidget):
     """The thumbnails in the filmstrip: click to open, scroll sideways with the wheel."""
     openRequested = Signal(str)
 
-    TW, TH, GAP = 56, 42, 9
+    TW, TH, GAP = 56, 42, 8
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.entries = []                    # [(path, QPixmap or None, ticked, current)]
+        self.entries = []                    # [(path, QPixmap or None, ticked, current, rating, flag, edited)]
         self._scroll = 0.0
         self._hover = -1
         self.setMouseTracking(True)
@@ -8479,13 +11988,13 @@ class ThumbRail(QWidget):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         p.setClipRect(QRectF(self.rect()).adjusted(-2, -6, 2, 6))
         y0 = 4.0
-        for i, (path, pix, ticked, current) in enumerate(self.entries):
+        for i, (path, pix, ticked, current, rating, flag, edited) in enumerate(self.entries):
             x = i * (self.TW + self.GAP) - self._scroll
             if x > self.width() or x + self.TW < 0:
                 continue
             dy = self._lift.x if i == self._lift_i else 0.0
             r = QRectF(x, y0 + dy, self.TW, self.TH)
-            path_ = rounded(r, 2.0)
+            path_ = rounded(r, rad(2.0))
             paint_small_shadow(p, path_, 2.0, 0.55, steps=3)
             if pix is not None and not pix.isNull():
                 p.save()
@@ -8498,10 +12007,14 @@ class ThumbRail(QWidget):
                 p.restore()
             else:
                 p.fillPath(path_, white(0.1))
+            if flag < 0:                         # rejected: faded, with the reject mark
+                p.fillPath(path_, black(0.55))
+            if rating or flag or edited:
+                self._paint_badges(p, r, rating, flag, edited)
             if current:
                 p.setPen(QPen(accent(), 2.0))
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawPath(rounded(r.adjusted(-1, -1, 1, 1), 3.0))
+                p.drawPath(rounded(r.adjusted(-1, -1, 1, 1), rad(2.0) + 1.0))
             if ticked:
                 dot = QRectF(r.right() - 6, r.top() - 3, 9, 9)
                 p.setPen(Qt.PenStyle.NoPen)
@@ -8510,6 +12023,31 @@ class ThumbRail(QWidget):
                 p.setBrush(accent())
                 p.drawEllipse(dot)
         p.end()
+
+    @staticmethod
+    def _paint_badges(p, r, rating, flag, edited):
+        """Small marks on a thumbnail: stars along the bottom, the flag top left, the
+        edited mark bottom right, each on a dark pill so it reads over any picture."""
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        if rating:
+            pill = QRectF(r.x() + 2, r.bottom() - 11, 4 + rating * 7.5, 9)
+            p.setBrush(black(0.5))
+            p.drawRoundedRect(pill, rad(4.5), rad(4.5))
+            for i in range(rating):
+                draw_icon(p, "star_f", QRectF(pill.x() + 2 + i * 7.5, pill.y() + 1, 7, 7), QColor(TEXT), stroke=1.0)
+        if flag:
+            box = QRectF(r.x() + 2, r.y() + 2, 11, 11)
+            p.setBrush(black(0.5))
+            p.drawEllipse(box)
+            draw_icon(p, "flag_f" if flag > 0 else "reject", box.adjusted(2, 2, -2, -2),
+                      QColor(TEXT if flag > 0 else REJECT_RED), stroke=2.0)
+        if edited:
+            box = QRectF(r.right() - 13, r.bottom() - 13, 11, 11)
+            p.setBrush(black(0.5))
+            p.drawEllipse(box)
+            draw_icon(p, "edited", box.adjusted(2, 2, -2, -2), QColor(TEXT), stroke=2.2)
+        p.restore()
 
 
 # ---------------------------------------------------------------------
@@ -8538,6 +12076,46 @@ class SheetSeparator(QWidget):
         p = QPainter(self)
         p.fillRect(self.rect(), white(self._a))
         p.end()
+
+
+class PageStack(QWidget):
+    """Pages of which one shows, and the stack is exactly as tall as that page.
+    (QStackedWidget takes the tallest page's height for its width, which left
+    gaps around the shorter pages.)"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
+        self._lay.setSpacing(0)
+        self._pages = []
+        self._current = -1
+
+    def addWidget(self, page):
+        self._pages.append(page)
+        self._lay.addWidget(page)
+        page.setVisible(len(self._pages) - 1 == self._current)
+        if self._current < 0:
+            self.setCurrentIndex(0)
+        return len(self._pages) - 1
+
+    def count(self):
+        return len(self._pages)
+
+    def widget(self, index):
+        return self._pages[index] if 0 <= index < len(self._pages) else None
+
+    def currentIndex(self):
+        return self._current
+
+    def currentWidget(self):
+        return self.widget(self._current)
+
+    def setCurrentIndex(self, index):
+        self._current = index
+        for i, page in enumerate(self._pages):
+            page.setVisible(i == index)
+        self.updateGeometry()
 
 
 class SheetDialog(QDialog):
@@ -8601,6 +12179,8 @@ class SheetDialog(QDialog):
         return col
 
     def section(self, col, title):
+        if col.count():                      # a line between sections; the footer draws the last one
+            col.addWidget(SheetSeparator(0.07))
         box = QWidget()
         lay = QVBoxLayout(box)
         lay.setContentsMargins(0, 12, 0, 12)
@@ -8609,7 +12189,6 @@ class SheetDialog(QDialog):
         cap.setContentsMargins(0, 0, 0, 4)
         lay.addWidget(cap)
         col.addWidget(box)
-        col.addWidget(SheetSeparator(0.07))
         return lay
 
     def showEvent(self, e):
@@ -8637,8 +12216,17 @@ class SheetDialog(QDialog):
         lay.activate()
         want = lay.totalSizeHint().height()
         if self._scroll is not None:
+            # measured at the width the column really gets: wrapped notes are much taller at the
+            # narrow width a plain size hint assumes, which left an empty band above the buttons
             inner = self._scroll.widget()
-            want = max(want, self.title.sizeHint().height() + inner.sizeHint().height() + 70)
+            bl = self.body_layout
+            others = [bl.itemAt(i).widget() for i in range(bl.count())
+                      if bl.itemAt(i).widget() not in (None, self._scroll)]
+            iw = max(120, w - sum(o.minimumWidth() for o in others))
+            ih = inner.heightForWidth(iw) if inner.hasHeightForWidth() else -1
+            ih = max([ih if ih > 0 else inner.sizeHint().height()] + [o.sizeHint().height() for o in others])
+            th = self.title.heightForWidth(w) if self.title.hasHeightForWidth() else -1
+            want = (th if th > 0 else self.title.sizeHint().height()) + ih + 70
         h = min(max(240, want), H - 48)
         self.sheet.setGeometry((W - w) // 2, (H - h) // 2, w, h)
 
@@ -8655,13 +12243,42 @@ class SheetDialog(QDialog):
         p.fillRect(self.rect(), black(0.38 * max(0.0, min(1.0, self._fade.x))))
         if self.sheet.isVisible():
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setOpacity(self.reveal.live_amount(self.sheet))            # it fades in with the sheet
             paint_shadow(p, QRectF(self.sheet.geometry()), GLASS_KINDS["sheet"]["r"], GLASS_KINDS["sheet"]["shadow"])
         p.end()
 
+    def layer_grab(self, rect, menu=None):
+        """A still picture of the sheet and what is behind it under rect, for the glass of a
+        menu opened in the sheet (a format list, say) to bend."""
+        dpr = max(1.0, self.devicePixelRatioF())
+        img = QImage(max(1, int(math.ceil(rect.width() * dpr))), max(1, int(math.ceil(rect.height() * dpr))),
+                     QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(QColor("#0d0d0e"))
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.save()
+        p.translate(-rect.x(), -rect.y())
+        if self._bg is not None:
+            p.drawImage(QPointF(0, 0), self._bg)
+        p.fillRect(QRectF(self.rect()), black(0.38 * max(0.0, min(1.0, self._fade.x))))
+        if self.sheet.isVisible():
+            spec = GLASS_KINDS["sheet"]
+            paint_shadow(p, QRectF(self.sheet.geometry()), spec["r"], spec["shadow"])
+        p.restore()
+        if self.sheet.isVisible():
+            render_part(p, self.sheet, self.sheet.geometry(), rect)
+        paint_open_menus(p, self, rect, menu)
+        p.end()
+        return img
+
     def keyPressEvent(self, e):
-        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.primary is not None:
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             fw = QApplication.focusWidget()
-            if not isinstance(fw, (QComboBox, QAbstractButton)):
+            if isinstance(fw, GlassButton) and self.isAncestorOf(fw) and fw.isEnabled():
+                fw.click()                       # Enter presses the button that has the focus
+                return
+            if self.primary is not None and not isinstance(fw, (QComboBox, QAbstractButton)):
                 self.primary.click()
                 return
         super().keyPressEvent(e)
@@ -8682,15 +12299,18 @@ class ExportDialog(SheetDialog):
 
     def _show_page(self, index):
         """Show one format's controls; the stack takes that page's height, not the tallest one's."""
-        P = QSizePolicy.Policy
-        for i in range(self.stack.count()):
-            self.stack.widget(i).setSizePolicy(P.Preferred, P.Preferred if i == index else P.Ignored)
         self.stack.setCurrentIndex(index)
-        self.stack.updateGeometry()
 
-    def __init__(self, parent, opts, heading, estimate=None, settings_only=False):
+    def __init__(self, parent, opts, heading, estimate=None, settings_only=False, sample=None):
         super().__init__(parent, heading, 860)
         self._estimate = estimate
+        if sample is not None and sample[1] is None:    # read once here, not on every change
+            try:
+                sample = (sample[0], capture_time(sample[0]) or
+                          datetime.datetime.fromtimestamp(os.path.getmtime(sample[0])))
+            except OSError:
+                sample = (sample[0], datetime.datetime.now())
+        self._sample = sample                    # (raw path, capture time) for the file name example
         self._out_dir = opts.out_dir
         self._base = opts.copy()                 # anything this dialog has no control for is kept
         self._bits_wanted = int(opts.bits)       # the depth asked for, kept while a format cannot hold it
@@ -8709,7 +12329,7 @@ class ExportDialog(SheetDialog):
         pl.setContentsMargins(8, 12, 8, 12)
         pl.setSpacing(3)
         cap = SLabel("Presets", "muted", wrap=False)
-        cap.setFont(ui_font(12.0, 600))
+        cap.setFont(ui_font(12.0, 500))
         cap.setContentsMargins(10, 0, 0, 6)
         pl.addWidget(cap)
         self._preset_buttons = []
@@ -8734,7 +12354,7 @@ class ExportDialog(SheetDialog):
             s.setSingleStep(step)
             s.setSuffix(suffix)
             s.setFixedHeight(28)
-            s.setFont(ui_font(12.5))
+            s.setFont(ui_font(13.0))
             if special:
                 s.setSpecialValueText(special)
             if tip:
@@ -8778,7 +12398,7 @@ class ExportDialog(SheetDialog):
         row(cl, "Format", self.cmb_fmt)
         self.cmb_bits = combo([])
         row(cl, "Bit depth", self.cmb_bits)
-        self.stack = QStackedWidget()
+        self.stack = PageStack()
         cl.addWidget(self.stack)
         self._pages = {}
 
@@ -8831,9 +12451,9 @@ class ExportDialog(SheetDialog):
         v.addWidget(self.sw_dng_curve)
         v.addWidget(muted_label("A DNG stays raw. It carries your white balance, rotation and colour "
                                 "matrices; a linear DNG also carries the demosaic, hot-pixel and "
-                                "chromatic aberration fixes, crop and straighten. Exposure, black point, "
-                                "roll-off, highlight reconstruction, IR mode, noise reduction and "
-                                "defringe are left to the raw converter."))
+                                "chromatic aberration fixes, crop and straighten. Exposure, the tone and "
+                                "presence sliders, black point, roll-off, highlight reconstruction, IR mode, "
+                                "noise reduction and defringe are left to the raw converter."))
 
         v = page("png")
         self.sl_png = slider("Compression effort", 1, 9, 6)
@@ -8937,7 +12557,7 @@ class ExportDialog(SheetDialog):
         row(cl, "Convert to", self.cmb_space)
         self.lbl_space = muted_label("")
         cl.addWidget(self.lbl_space)
-        self.lbl_chain = muted_label("", mono=True)
+        self.lbl_chain = muted_label("")
         cl.addWidget(self.lbl_chain)
         self.sw_icc = SwitchRow("Embed the matching ICC profile", True,
                                 "Without it, other programs have to guess the colour space (they assume sRGB)")
@@ -8966,10 +12586,24 @@ class ExportDialog(SheetDialog):
         r = hrow(self.btn_same, self.btn_choose, None)
         r.setContentsMargins(0, 2, 0, 4)
         cl.addLayout(r)
-        self.edit_suffix = QLineEdit()
-        self.edit_suffix.setFixedHeight(28)
-        self.edit_suffix.setPlaceholderText("optional, e.g.  _edit")
-        row(cl, "Name suffix", self.edit_suffix)
+        self.edit_name = QLineEdit()
+        self.edit_name.setFixedHeight(28)
+        self.edit_name.setPlaceholderText("{name}")
+        self.edit_name.setToolTip("Type anything; these words in braces are filled in for each image:\n" +
+                                  "\n".join(f"{tok}   {what}" for tok, _l, what in NAME_TOKENS))
+        row(cl, "File name", self.edit_name)
+        tokens = QHBoxLayout()
+        tokens.setContentsMargins(LW + 10, 0, 0, 0)
+        tokens.setSpacing(4)
+        for tok, label, what in NAME_TOKENS:
+            b = GlassButton(label, None, "btn", f"Add {tok}: {what}")
+            b.clicked.connect(lambda _c=False, tok=tok: self._insert_token(tok))
+            tokens.addWidget(b)
+        tokens.addStretch(1)
+        cl.addLayout(tokens)
+        self.lbl_name = muted_label("")
+        self.lbl_name.setContentsMargins(LW + 10, 0, 0, 4)
+        cl.addWidget(self.lbl_name)
         self.sw_overwrite = SwitchRow("Replace files that already exist", False,
                                       "Off: a number is added to the name instead (DSC0001_1.tiff)")
         cl.addWidget(self.sw_overwrite)
@@ -9013,7 +12647,7 @@ class ExportDialog(SheetDialog):
             wdg.currentIndexChanged.connect(self._touched)
         for wdg in self.findChildren(QSpinBox):
             wdg.valueChanged.connect(self._touched)
-        self.edit_suffix.textChanged.connect(self._touched)
+        self.edit_name.textChanged.connect(self._touched)
         self._touched()
 
     @staticmethod
@@ -9069,7 +12703,7 @@ class ExportDialog(SheetDialog):
             self.sw_gps.setChecked(o.strip_gps)
             self.spin_dpi.setValue(int(o.dpi))
             self._out_dir = o.out_dir
-            self.edit_suffix.setText(o.suffix)
+            self.edit_name.setText((o.name_template or "{name}") + (o.suffix or ""))
             self.sw_overwrite.setChecked(o.overwrite)
         finally:
             for wdg in quiet:
@@ -9156,6 +12790,20 @@ class ExportDialog(SheetDialog):
             b.setChecked(i == self._preset_on)
         self._estimate_text = ""
         self.lbl_estimate.setText(export_summary(o))
+        path, taken = self._sample or (os.path.join("DCIM", "DSC00687.SRF"), datetime.datetime(2026, 10, 13, 10, 58, 54))
+        first = export_stem(path, o, 1, taken) + EXPORT_FORMATS[o.fmt][1]
+        self.lbl_name.setText(f"For example {first}" + (". The number counts up through each export."
+                                                         if "{num}" in o.name_template.lower() else ""))
+
+    def _insert_token(self, tok):
+        e = self.edit_name
+        text, at = e.text(), e.cursorPosition()
+        if not e.hasFocus() and not e.hasSelectedText():
+            at = len(text)                       # clicked straight away: add at the end
+        sep = "_" if at and text[at - 1:at] not in ("_", "-", " ", "") and tok != "{name}" else ""
+        e.setText(text[:at] + sep + tok + text[at:])
+        e.setCursorPosition(at + len(sep) + len(tok))
+        e.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _refresh_notes(self, *_):
         o = self.options()
@@ -9179,9 +12827,9 @@ class ExportDialog(SheetDialog):
         if raw:
             self.lbl_space.setText("Not used for DNG: the pixels stay in the camera's own colour and the "
                                    "file carries the matrices that describe it.")
-            self.lbl_chain.setText("camera RGBE  +  ColorMatrix (Kelvin)\n"
-                                   "+  ForwardMatrix (colour)  +  as-shot neutral"
-                                   + ("\n+  the Sony look (embedded camera profile)"
+            self.lbl_chain.setText("In the file: camera RGBE + ColorMatrix (Kelvin) + ForwardMatrix (colour) + "
+                                   "as-shot neutral"
+                                   + (" + the Sony look (embedded camera profile)"
                                       if o.dng_look != "none" and dng_looks_available() else ""))
         else:
             if fmt == "exr":
@@ -9201,11 +12849,11 @@ class ExportDialog(SheetDialog):
             curve = "no curve (linear)" if fmt == "exr" else {
                 "srgb": "sRGB curve", "rec709": "Rec.709 curve", "linear": "no curve (linear)"}.get(
                 trc[0], f"gamma {trc[1]:.2f}" if len(trc) > 1 else "")
-            self.lbl_chain.setText("camera RGBE > white balance > XYZ (D50)\n"
-                                   f"> {COLOR_SPACES[key]['label']} primaries > {curve}\n"
-                                   "Sony colour images: Sony matrix > white balance > camera tone curve\n"
-                                   "> camera Y / colour-difference stage\n"
-                                   f"> sRGB > {COLOR_SPACES[key]['label']} primaries > {curve}")
+            space = COLOR_SPACES[key]['label']
+            self.lbl_chain.setText(f"Adobe-style colour: camera RGBE → white balance → XYZ (D50) → {space} "
+                                   f"primaries → {curve}\n"
+                                   "Sony colour: Sony matrix → white balance → camera tone curve → camera Y / "
+                                   f"colour-difference stage → sRGB → {space} primaries → {curve}")
         self.lbl_dest.setText(self._out_dir if self._out_dir else "Next to each raw file")
         self._touched()
 
@@ -9226,11 +12874,11 @@ class ExportDialog(SheetDialog):
         try:
             o = self.options()
             size, w, h, used = self._estimate(o)
-            text = f"{human_size(size)}   ·   {w} × {h} px"
+            text = f"{human_size(size)}, {w} × {h} px"
             if used is not None:
-                text += (f"   ·   quality {used}{' dB' if o.fmt == 'jp2' else ''} is the highest "
+                text += (f", quality {used}{' dB' if o.fmt == 'jp2' else ''} is the highest "
                          f"that fits {o.target_kb} KB")
-            self.lbl_estimate.setText(text + "   (the image on screen)")
+            self.lbl_estimate.setText(text + " for the image on screen")
         except Exception as exc:
             self.lbl_estimate.setText(f"Could not estimate: {exc}")
         finally:
@@ -9275,7 +12923,8 @@ class ExportDialog(SheetDialog):
         o.dng_own_profile = self.sw_dng_profile.isChecked()
         o.dng_linear_curve = self.sw_dng_curve.isChecked()
         o.dng_look = self.cmb_dng_look.currentData() if dng_looks_available() else "none"
-        o.suffix = self.edit_suffix.text().strip()
+        o.name_template = self.edit_name.text().strip() or "{name}"
+        o.suffix = ""
         o.out_dir = self._out_dir
         o.overwrite = self.sw_overwrite.isChecked()
         return o
@@ -9299,17 +12948,30 @@ class PresetsBackground(QWidget):
         p.end()
 
 
-class SyncDialog(SheetDialog):
-    """Choose which parts of the current image's edits are copied to the ticked images."""
+class GroupsDialog(SheetDialog):
+    """Choose which parts of an image's edits to use: for Sync, Copy settings and Save
+    as preset (which also asks for a name). checked: the groups switched on at first
+    (None: everything but crop)."""
 
-    def __init__(self, parent, count):
-        super().__init__(parent, f"Copy this image's edits to {count} ticked image{'s' if count != 1 else ''}",
-                         440)
+    def __init__(self, parent, title, action, checked=None, name=None, names=(), heading="What to copy"):
+        super().__init__(parent, title, 440)
         col = self.scroll_column()
-        cl = self.section(col, "What to copy")
+        self.name_edit = None
+        self._names = {n.casefold() for n in names}
+        self._action = action
+        if name is not None:
+            cl = self.section(col, "Name")
+            self.name_edit = QLineEdit(name)
+            self.name_edit.setFixedHeight(28)
+            self.name_edit.setPlaceholderText("For example: Warm evening, or Studio flash")
+            self.name_edit.setMaxLength(60)
+            cl.addWidget(self.name_edit)
+        cl = self.section(col, heading)
         self._rows = []
         for label, _fields in SYNC_GROUPS:
-            row = SwitchRow(label, not label.startswith("Crop"))
+            row = SwitchRow(label, (label in checked) if checked is not None
+                            else not label.startswith(("Crop", "Masks")))
+            row.toggled.connect(self._check)
             self._rows.append((label, row))
             cl.addWidget(row)
         cl.addWidget(muted_label("'As shot' and 'Auto' white balance are measured again for every image "
@@ -9318,16 +12980,200 @@ class SyncDialog(SheetDialog):
         col.addStretch(1)
         self.footer.addStretch(1)
         cancel = GlassButton("Cancel", None, "btn")
-        ok = GlassButton("Sync", None, "pri")
-        ok.setMinimumWidth(88)
+        self.ok = GlassButton(action, None, "pri")
+        self.ok.setMinimumWidth(88)
         self.footer.addWidget(cancel)
-        self.footer.addWidget(ok)
-        self.primary = ok
+        self.footer.addWidget(self.ok)
+        self.primary = self.ok
         cancel.clicked.connect(self.reject)
-        ok.clicked.connect(self.accept)
+        self.ok.clicked.connect(self.accept)
+        if self.name_edit is not None:
+            self.name_edit.textChanged.connect(self._check)
+        self._check()
+
+    def _check(self, *_):
+        named = self.name_edit is None or bool(self.name())
+        self.ok.setEnabled(named and bool(self.groups()))
+        if self.name_edit is not None:            # saving under a name that exists replaces that preset
+            self.ok.setText("Replace" if self.name().casefold() in self._names else self._action)
+
+    def name(self):
+        return self.name_edit.text().strip() if self.name_edit is not None else ""
 
     def groups(self):
         return {label for label, row in self._rows if row.isChecked()}
+
+
+class SyncDialog(GroupsDialog):
+    """Choose which parts of the current image's edits are copied to the ticked images."""
+
+    def __init__(self, parent, count, checked=None):
+        super().__init__(parent, f"Copy this image's edits to {count} ticked image{'s' if count != 1 else ''}",
+                         "Sync", checked)
+
+
+class Keycap(QWidget):
+    """One key, drawn as a small cap: its name on a raised step with a hairline."""
+
+    def __init__(self, text, parent=None):
+        super().__init__(parent)
+        self._text = text
+        self.setFont(ui_font(12.0, 500))
+        tw = QFontMetricsF(self.font()).horizontalAdvance(text)
+        self.setFixedSize(int(math.ceil(max(24.0, tw + 14.0))), 24)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -2.5)
+        p.fillPath(rounded(r.translated(0, 2), rad(6.0)), black(0.32))
+        path = rounded(r, rad(6.0))
+        p.fillPath(path, rgba(58, 58, 64, 1.0))
+        p.setPen(QPen(white(0.10), 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+        draw_text(p, r, int(Qt.AlignmentFlag.AlignCenter), self._text, TEXT, 0.0, self.font())
+        p.end()
+
+
+SHORTCUTS = (
+    ("Files and export", (
+        ("Add files", ("Ctrl+O",)),
+        ("Add a folder", ("Ctrl+Shift+O",)),
+        ("Export this image", ("Ctrl+E",)),
+        ("Export the ticked images", ("Ctrl+Shift+E",)),
+    )),
+    ("Picture", (
+        ("Fit in the window", ("F",)),
+        ("One screen pixel per image pixel, or back to Fit", ("Z",)),
+        ("Zoom in, zoom out", ("+", "−")),
+        ("Before and after", ("\\",)),
+        ("Show clipped highlights and shadows", ("J",)),
+        ("Show or hide the scope", ("H",)),
+        ("Hide the library, hide Develop", ("Tab", "Shift+Tab")),
+    )),
+    ("Tools and edits", (
+        ("Move", ("V",)),
+        ("Crop and straighten", ("C",)),
+        ("Pick a white point", ("W",)),
+        ("Rotate right, rotate left", ("R", "Shift+R")),
+        ("Undo", ("Ctrl+Z",)),
+        ("Redo", ("Ctrl+Shift+Z", "Ctrl+Y")),
+        ("Copy settings, paste them", ("Ctrl+Shift+C", "Ctrl+Shift+V")),
+    )),
+    ("Masks", (
+        ("New brush mask", ("K",)),
+        ("New linear gradient, radial gradient", ("M", "Shift+M")),
+        ("Show or hide the red overlay", ("O",)),
+        ("Smaller brush, larger brush", ("[", "]")),
+        ("Erase while you paint (hold)", ("Alt",)),
+        ("Delete the selected mask", ("Delete",)),
+    )),
+    ("Tone curve, once it has focus", (
+        ("Move the selected point", ("Arrow keys",)),
+        ("Move it in bigger steps", ("Shift+Arrow keys",)),
+        ("Select the previous or next point", ("[", "]")),
+        ("Remove the selected point", ("Delete",)),
+    )),
+    ("Rating and flags", (
+        ("No stars, 1 to 5 stars", ("0", "1 … 5")),
+        ("Pick, reject", ("P", "X")),
+        ("Clear the flag", ("U",)),
+    )),
+    ("Focus and menus", (
+        ("Next or previous area", ("F6", "Shift+F6")),
+        ("Next or previous control, once one has focus", ("Tab", "Shift+Tab")),
+        ("Back to the picture", ("Esc",)),
+        ("Appearance, shortcuts and about", ("Ctrl+,",)),
+        ("This list", ("F1",)),
+    )),
+)
+
+
+class MessageSheet(SheetDialog):
+    """A short message, such as an error, as a glass sheet like the others (the system's
+    message box still looked like the app before its redesign). Any details sit under
+    it in small type, with a button that copies them."""
+
+    def __init__(self, parent, title, text, details=""):
+        super().__init__(parent, title, 560)
+        col = self.scroll_column()
+        msg = SLabel(text, "text", wrap=True)
+        msg.setContentsMargins(0, 12, 0, 12 if not details else 4)
+        col.addWidget(msg)
+        if details:
+            box = SLabel(details, "mono", wrap=True)
+            box.setContentsMargins(0, 8, 0, 12)
+            col.addWidget(box)
+            copy = GlassButton("Copy details", None, "flat")
+            copy.clicked.connect(lambda: QApplication.clipboard().setText(details))
+            self.footer.addWidget(copy)
+        col.addStretch(1)
+        self.footer.addStretch(1)
+        ok = GlassButton("OK", None, "pri")
+        ok.setMinimumWidth(88)
+        self.footer.addWidget(ok)
+        self.primary = ok
+        ok.clicked.connect(self.accept)
+        ok.setFocus()
+
+
+def show_message(parent, title, text, details=""):
+    """A message sheet over the app's window, or the plain system box when there is none."""
+    host = parent.window() if parent is not None else None
+    if host is not None and host.isVisible():
+        MessageSheet(parent, title, text, details).exec()
+        return
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle(title)
+    box.setText(text)
+    if details:
+        box.setDetailedText(details)
+    box.exec()
+
+
+class ShortcutsDialog(SheetDialog):
+    """Every keyboard shortcut, grouped, with its keys drawn as caps."""
+
+    def __init__(self, parent):
+        super().__init__(parent, "Keyboard shortcuts", 880)
+        col = self.scroll_column()
+        pair = QHBoxLayout()
+        pair.setContentsMargins(0, 0, 0, 0)
+        pair.setSpacing(40)
+        sides = (QVBoxLayout(), QVBoxLayout())
+        for side in sides:
+            side.setContentsMargins(0, 0, 0, 0)
+            side.setSpacing(0)
+            pair.addLayout(side, 1)
+        col.addLayout(pair)
+        for n, (title, rows) in enumerate(SHORTCUTS):
+            lay = self.section(sides[n % 2], title)
+            for label, combos in rows:
+                row = QHBoxLayout()
+                row.setContentsMargins(0, 0, 0, 0)
+                row.setSpacing(4)
+                text = SLabel(label, "text", wrap=False)
+                row.addWidget(text, 1)
+                for i, combo in enumerate(combos):
+                    if i:
+                        row.addSpacing(16)
+                    for j, key in enumerate(combo.split("+") if combo != "+" else ["+"]):
+                        row.addWidget(Keycap(key), 0, Qt.AlignmentFlag.AlignVCenter)
+                box = QWidget()
+                box.setLayout(row)
+                box.setMinimumHeight(32)
+                lay.addWidget(box)
+        for side in sides:
+            side.addStretch(1)
+        col.addStretch(1)
+        self.footer.addStretch(1)
+        done = GlassButton("Close", None, "pri")
+        done.setMinimumWidth(88)
+        self.footer.addWidget(done)
+        self.primary = done
+        done.clicked.connect(self.accept)
 
 
 # ---------------------------------------------------------------------
@@ -9393,16 +13239,131 @@ def _is_checked(value):
     return value in (Qt.CheckState.Checked, 2) or getattr(value, "value", None) == 2
 
 
+REJECT_RED = "#ff6a5a"                   # a rejected image's mark (the clipping markers' red)
+
+# What the library shows and in which order (v21.0.10). The test gets (rating, flag, edited).
+LIBRARY_SHOW = (
+    ("all", "All images", lambda r, f, e: True),
+    ("picks", "Picks", lambda r, f, e: f > 0),
+    ("unrejected", "Not rejected", lambda r, f, e: f >= 0),
+    ("unflagged", "Unflagged", lambda r, f, e: f == 0),
+    ("rejected", "Rejected", lambda r, f, e: f < 0),
+    ("r1", "1 star and up", lambda r, f, e: r >= 1),
+    ("r2", "2 stars and up", lambda r, f, e: r >= 2),
+    ("r3", "3 stars and up", lambda r, f, e: r >= 3),
+    ("r4", "4 stars and up", lambda r, f, e: r >= 4),
+    ("r5", "5 stars", lambda r, f, e: r >= 5),
+    ("unrated", "Unrated", lambda r, f, e: r == 0),
+    ("edited", "Edited", lambda r, f, e: e),
+    ("unedited", "Not edited", lambda r, f, e: not e),
+)
+LIBRARY_SORT = (("name", "By name"), ("date", "By date taken"), ("rating", "By rating"),
+                ("flag", "By flag"), ("edited", "Edited first"))
+
+# list item roles beyond the path (UserRole)
+ROLE_ORDER = Qt.ItemDataRole.UserRole + 4
+
+
+class LibraryItem(QListWidgetItem):
+    """A library row; sorting uses the order the window works out (ROLE_ORDER), so the
+    list can be put in any order without losing the current row or the selection."""
+
+    def __lt__(self, other):
+        a, b = self.data(ROLE_ORDER), other.data(ROLE_ORDER)
+        return (a if a is not None else 0) < (b if b is not None else 0)
+
+
+def paint_marks(p, x, y, rating, flag, size=11.0, gap=1.5, empty=None, flag_hint=False):
+    """Stars and the pick / reject mark in one line from (x, y) (top left), as in the
+    library rows. empty: None draws nothing for unset stars, 'dots' small dots, 'stars'
+    outlines (to click). Returns the rects of the 5 stars and of the flag."""
+    stars = []
+    for i in range(5):
+        r = QRectF(x + i * (size + gap), y, size, size)
+        stars.append(r)
+        if i < rating:
+            draw_icon(p, "star_f", r, QColor(TEXT), stroke=1.2)
+        elif empty == "stars":
+            draw_icon(p, "star", r, QColor(FAINT), stroke=1.4)
+        elif empty == "dots":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(white(0.22))
+            p.drawEllipse(r.center(), 1.3, 1.3)
+    fr = QRectF(x + 5 * (size + gap) + 5, y, size, size)
+    if flag > 0:
+        draw_icon(p, "flag_f", fr, QColor(TEXT), stroke=1.5)
+    elif flag < 0:
+        draw_icon(p, "reject", fr, QColor(REJECT_RED), stroke=2.0)
+    elif flag_hint:
+        draw_icon(p, "flag", fr, QColor(FAINT), stroke=1.5)
+    return stars, fr
+
+
+class MarkView(QWidget):
+    """The open image's rating and flag, in the top bar next to its name (hidden while it has neither)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rating, self.flag = 0, 0
+        self.setFixedHeight(16)
+        self.hide()
+
+    def set_marks(self, rating, flag):
+        self.rating, self.flag = int(rating), int(flag)
+        n = self.rating + (1 if self.flag else 0)
+        self.setFixedWidth(max(1, int(round(n * 13 + (3 if self.flag and self.rating else 0)))))
+        words = []
+        if self.rating:
+            words.append(f"{self.rating} star{'s' if self.rating != 1 else ''}")
+        if self.flag:
+            words.append("picked" if self.flag > 0 else "rejected")
+        self.setToolTip((", ".join(words)).capitalize() + ".  Keys 0 to 5 rate, P picks, X rejects, U clears the flag")
+        self.setVisible(n > 0)
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        y = (self.height() - 12) / 2.0
+        x = 0.0
+        for _i in range(self.rating):
+            draw_icon(p, "star_f", QRectF(x, y, 12, 12), QColor(TEXT), shadow=True, stroke=1.2)
+            x += 13
+        if self.flag:
+            x += 3 if self.rating else 0
+            draw_icon(p, "flag_f" if self.flag > 0 else "reject", QRectF(x, y, 12, 12),
+                      QColor(TEXT if self.flag > 0 else REJECT_RED), shadow=True, stroke=1.8)
+        p.end()
+
+
 class LibraryDelegate(QStyledItemDelegate):
-    """One row of the library: tick box, thumbnail, name."""
+    """One row of the library: tick box, thumbnail, name; under the name the rating
+    (click a star), the pick / reject flag (click to pick) and an edited mark."""
     ROW = 52
 
     def __init__(self, view):
         super().__init__(view)
         self.view = view
+        self.marks = lambda path: (0, 0, False)  # set by the window: path -> (rating, flag, edited)
+        self.on_rate = None                      # (path, stars)
+        self.on_flag = None                      # (path, flag)
+        self._armed = False                      # the press began on the row that was already open
+        view.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        # seen before the list moves its current row, so a click that opens a row never also rates it
+        if ev.type() == QEvent.Type.MouseButtonPress:
+            idx = self.view.indexAt(ev.position().toPoint())
+            self._armed = idx.isValid() and idx == self.view.currentIndex()
+        return False
+
+    def clickable(self, index):
+        """Are this row's stars and flag live? Only on the open image's row, and only when
+        ratings and clicking them are on (a first click on a row just opens it)."""
+        return ratings_on() and bool(APPEARANCE.get("rate_clicks", True)) and index == self.view.currentIndex()
 
     def sizeHint(self, opt, index):
-        return QSize(200, self.ROW + 3)
+        return QSize(200, self.ROW + 4)
 
     @staticmethod
     def _check_rect(rect):
@@ -9416,7 +13377,7 @@ class LibraryDelegate(QStyledItemDelegate):
         cur = index == self.view.currentIndex()
         sel = bool(opt.state & QStyle.StateFlag.State_Selected)
         hover = bool(opt.state & QStyle.StateFlag.State_MouseOver)
-        path = rounded(r, 8.0)
+        path = rounded(r, rad(8.0))
         if cur:
             paint_small_shadow(p, path, 2.0, 0.35)
             g = QLinearGradient(r.topLeft(), r.bottomLeft())
@@ -9428,7 +13389,7 @@ class LibraryDelegate(QStyledItemDelegate):
         elif hover:
             p.fillPath(path, white(0.07))
         cb = self._check_rect(opt.rect)
-        cpath = rounded(cb, 4.0)
+        cpath = rounded(cb, rad(4.0))
         if _is_checked(index.data(Qt.ItemDataRole.CheckStateRole)):
             p.fillPath(cpath, accent())
             pen = QPen(QColor("#ffffff"), 1.8)
@@ -9442,9 +13403,9 @@ class LibraryDelegate(QStyledItemDelegate):
             p.fillPath(cpath, black(0.35))
             p.setPen(QPen(white(0.45), 1.0))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPath(rounded(cb.adjusted(0.5, 0.5, -0.5, -0.5), 3.5))
+            p.drawPath(rounded(cb.adjusted(0.5, 0.5, -0.5, -0.5), max(0.0, rad(4.0) - 0.5)))
         th = QRectF(cb.right() + 10, r.center().y() - 21, 56, 42)
-        tpath = rounded(th, 2.0)
+        tpath = rounded(th, rad(2.0))
         paint_small_shadow(p, tpath, 2.0, 0.55, steps=3)
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         pix = icon.pixmap(QSize(160, 120)) if isinstance(icon, QIcon) and not icon.isNull() else None
@@ -9459,24 +13420,80 @@ class LibraryDelegate(QStyledItemDelegate):
             p.restore()
         else:
             p.fillPath(tpath, white(0.08))
+        rating, flag, edited = self.marks(index.data(Qt.ItemDataRole.UserRole))
+        if flag < 0:                                   # rejected: the thumbnail fades back
+            p.fillPath(tpath, black(0.55))
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        f = ui_font(12.5, 600 if cur else 400)
-        tr = QRectF(th.right() + 10, r.y(), r.right() - th.right() - 18, r.height())
+        f = ui_font(13.0, 500 if cur else 400)
+        tr = QRectF(th.right() + 10, r.center().y() - 19, r.right() - th.right() - 18, 18)
         text = QFontMetricsF(f).elidedText(text, Qt.TextElideMode.ElideRight, tr.width())
-        draw_text(p, tr, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text, "#f0f0f3", 0.4, f)
+        draw_text(p, tr, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text,
+                  MUTED if flag < 0 else TEXT, 0.4, f)
+        if ratings_on():
+            live = self.clickable(index)             # outlines only where a click rates
+            paint_marks(p, tr.x(), r.center().y() + 4, rating, flag, empty="stars" if live else "dots",
+                        flag_hint=live)
+        if edited:
+            draw_icon(p, "edited", QRectF(tr.right() - 13, r.center().y() + 3.5, 13, 13), QColor(FAINT), stroke=1.6)
+        if cur and focus_visible(self.view):           # keyboard focus sits on the current row
+            p.setPen(QPen(accent(), 1.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(rounded(r.adjusted(0.75, 0.75, -0.75, -0.75), max(0.0, rad(8.0) - 0.75)))
         p.restore()
+
+    def _mark_rects(self, rect):
+        """Where paint_marks puts the 5 stars and the flag in a row."""
+        r = QRectF(rect).adjusted(0, 1.5, 0, -1.5)
+        x = self._check_rect(rect).right() + 10 + 56 + 10
+        y = r.center().y() + 4
+        stars = [QRectF(x + i * 12.5, y, 11, 11) for i in range(5)]
+        return stars, QRectF(x + 5 * 12.5 + 5, y, 11, 11)
+
+    def _mark_hit(self, rect, pos):
+        """('star', n) / ('flag', None) under pos, with a little slack, or None."""
+        stars, fr = self._mark_rects(rect)
+        for i, sr in enumerate(stars):
+            if sr.adjusted(-0.75, -4, 0.75, 4).contains(pos):
+                return "star", i + 1
+        if fr.adjusted(-3, -4, 3, 4).contains(pos):
+            return "flag", None
+        return None
 
     def editorEvent(self, event, model, opt, index):
         t = event.type()
         if t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
-            if (event.button() == Qt.MouseButton.LeftButton and
-                    self._check_rect(opt.rect).adjusted(-6, -8, 6, 8).contains(event.position())):
+            if event.button() != Qt.MouseButton.LeftButton:
+                return False
+            if self._check_rect(opt.rect).adjusted(-6, -8, 6, 8).contains(event.position()):
                 if t == QEvent.Type.MouseButtonRelease:
                     on = _is_checked(index.data(Qt.ItemDataRole.CheckStateRole))
                     model.setData(index, (Qt.CheckState.Unchecked if on else Qt.CheckState.Checked).value,
                                   Qt.ItemDataRole.CheckStateRole)
                 return True
+            hit = self._mark_hit(opt.rect, event.position()) if self.clickable(index) else None
+            if hit is not None and self._armed:
+                if t == QEvent.Type.MouseButtonRelease:
+                    path = index.data(Qt.ItemDataRole.UserRole)
+                    rating, flag, _edited = self.marks(path)
+                    if hit[0] == "star" and self.on_rate is not None:
+                        self.on_rate(path, 0 if hit[1] == rating else hit[1])     # the same star again clears
+                    elif hit[0] == "flag" and self.on_flag is not None:
+                        self.on_flag(path, 0 if flag else 1)
+                return True
         return False
+
+    def helpEvent(self, event, view, opt, index):
+        if event.type() == QEvent.Type.ToolTip and index.isValid() and self.clickable(index):
+            hit = self._mark_hit(opt.rect, QPointF(event.pos()))
+            tip = None
+            if hit is not None and hit[0] == "star":
+                tip = f"{hit[1]} star{'s' if hit[1] != 1 else ''}  ({hit[1]}). Click again to clear  (0)"
+            elif hit is not None:
+                tip = "Pick  (P), reject  (X), clear the flag  (U)"
+            if tip:
+                QToolTip.showText(event.globalPos(), tip, view)
+                return True
+        return super().helpEvent(event, view, opt, index)
 
 
 # ---------------------------------------------------------------------
@@ -9559,6 +13576,7 @@ class ExportThread(QThread):
 
     def run(self):
         done, errors = [], []
+        written = set()                          # never two images of this run under one name
         try:
             for i, (path, edit, sensor, meta) in enumerate(self._jobs):
                 if self._cancel:
@@ -9568,7 +13586,8 @@ class ExportThread(QThread):
                 try:
                     if sensor is None:
                         sensor = read_sensor(path)
-                    dst = export_path_for(path, self._opts)
+                    dst = export_path_for(path, self._opts, i + 1, reserved=written)
+                    written.add(os.path.normcase(dst))
                     export_image(sensor, edit, self._opts, dst, meta)
                     done.append(dst)
                 except Exception as exc:
@@ -9595,6 +13614,11 @@ class Entry:
         self.off = set()
         self.history = []
         self.hpos = -1
+        self.rating = 0                          # 0 .. 5 stars
+        self.flag = 0                            # 1 pick, -1 reject, 0 neither
+        self.marked = False                      # rated or flagged at some point: keep its record up to date
+        self.taken = None                        # capture time (datetime), read on the thumbnail thread
+        self.mtime = 0.0                         # the file's date, for sorting until `taken` is known
 
 
 ASPECTS = [("Free", None), ("Original", "original"), ("1 : 1", 1.0), ("4 : 3", 4 / 3), ("3 : 2", 3 / 2),
@@ -9602,24 +13626,28 @@ ASPECTS = [("Free", None), ("Original", "original"), ("1 : 1", 1.0), ("4 : 3", 4
            ("9 : 16  (portrait)", 9 / 16), ("4 : 5  (portrait)", 4 / 5)]
 
 SECTION_FIELDS = {
-    "colour": ("render", "sony_curve"),
+    "colour": ("render", "sony_curve", "contrast", "saturation"),
+    "curve": ("tone_curve",),
     "wb": ("wb_preset", "temp", "tint"),
-    "light": ("exposure", "black_point", "rolloff", "highlights", "ir"),
+    "light": ("exposure", "tone_highlights", "tone_shadows", "whites", "blacks", "black_point",
+              "rolloff", "highlights", "ir"),
+    "presence": ("texture", "clarity", "dehaze"),
     "crop": ("rot_k", "flip", "straighten", "crop"),
     "lens": ("ca_red", "ca_blue", "defringe"),
     "noise": ("chroma_nr",),
     "sensor": ("demosaic", "hot_pixels", "black_mode"),
+    "masks": ("masks",),
 }
 DEFAULT_FIELDS = ("render", "sony_curve", "wb_preset", "temp", "tint", "exposure", "black_point", "rolloff",
                   "highlights", "ir", "black_mode", "demosaic", "hot_pixels", "ca_red", "ca_blue", "chroma_nr",
-                  "defringe")
+                  "defringe", "tone_curve") + BASIC_FIELDS
 # v21's defaults for new images: Sony 'Real' colour, as-shot white balance, the edge-aware
 # demosaic and the camera's own black level; everything else off or neutral.
 BUILTIN_DEFAULTS = {"render": "sony", "sony_curve": "real", "wb_preset": "asshot", "demosaic": "guided",
                     "black_mode": "camera", "rolloff": False}
 COLOUR_MODES = [("Sony Real", "real"), ("Sony Standard", "standard"), ("Adobe-style", "adobe")]
-CARDS_OPEN_DEFAULT = {"colour": True, "wb": True, "light": True, "crop": False, "lens": False, "noise": False,
-                      "sensor": False, "info": False}
+CARDS_OPEN_DEFAULT = {"colour": True, "curve": False, "wb": True, "light": True, "presence": True, "crop": False, "lens": False, "noise": False,
+                      "sensor": False, "masks": True, "info": False}
 
 
 def clean_defaults(d):
@@ -9632,7 +13660,11 @@ def clean_defaults(d):
         if k not in DEFAULT_FIELDS:
             continue
         ref = getattr(base, k)
-        if k in ("temp", "tint"):
+        if k == "tone_curve":
+            c = clean_tone_curve(v)
+            if c is not None:
+                out[k] = c
+        elif k in ("temp", "tint"):
             if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)):
                 out[k] = None if v is None else float(v)
         elif isinstance(ref, bool):
@@ -9658,6 +13690,7 @@ def clean_defaults(d):
         out.pop("tint", None)
     for k, lo, hi in (("exposure", -5.0, 5.0), ("black_point", 0, 500), ("ca_red", -60.0, 60.0),
                       ("ca_blue", -60.0, 60.0), ("chroma_nr", 0, 100), ("defringe", 0, 100),
+                      *((f, -100, 100) for f in BASIC_FIELDS),
                       ("temp", TEMP_MIN, TEMP_MAX), ("tint", TINT_MIN, TINT_MAX)):
         if out.get(k) is not None:
             out[k] = type(out[k])(min(max(out[k], lo), hi))
@@ -9673,6 +13706,157 @@ def edit_from_defaults(defaults):
     return e
 
 
+# ---- each image's edits, kept between launches (v21.0.9)
+
+def edits_store_path():
+    """edits.json in the app's data folder (on Windows %APPDATA%\\F828 RGBE Converter);
+    the F828_DATA_DIR environment variable puts it elsewhere (tests use that)."""
+    base = os.environ.get("F828_DATA_DIR") or \
+        QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+    if not base:
+        base = os.path.join(os.path.expanduser("~"), ".f828_converter")
+    return os.path.join(base, "edits.json")
+
+
+def clean_edit(d):
+    """An Edit from a stored record. Develop fields go through clean_defaults(); anything
+    missing, unknown or out of range stays at the plain default. Per-file white balance
+    (as shot, auto, presets) is resolved again when the image opens."""
+    if not isinstance(d, dict):
+        return None
+    e = Edit()
+    for k, v in clean_defaults(d).items():
+        setattr(e, k, v)
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    rk = d.get("rot_k")
+    if rk is None or (num(rk) and float(rk).is_integer()):
+        e.rot_k = None if rk is None else int(rk) % 4
+    if isinstance(d.get("flip"), bool):
+        e.flip = d["flip"]
+    if num(d.get("straighten")):
+        e.straighten = float(min(max(d["straighten"], -20.0), 20.0))
+    c = d.get("crop")
+    if isinstance(c, (list, tuple)) and len(c) == 4 and all(num(v) for v in c):
+        x0, y0, x1, y1 = (min(max(float(v), 0.0), 1.0) for v in c)
+        if x1 - x0 > 1e-3 and y1 - y0 > 1e-3:
+            e.crop = (x0, y0, x1, y1)
+    e.masks = clean_masks(d.get("masks"))
+    if e.demosaic == "idc" and not idc_demosaic_available():
+        e.demosaic = "guided"
+    return e
+
+
+class EditStore:
+    """Every edited image's settings, in one JSON file keyed by the raw file's path, so
+    they come back when the app opens again. Nothing is written next to the raw files.
+    A raw found under another path (a moved or copied folder) is matched by its name,
+    size and modification time. Records of images that are no longer in the library
+    are kept, so adding them again brings their edits back."""
+
+    VERSION = 1
+
+    def __init__(self, path):
+        self.path = path
+        self.records = self._read()
+
+    def _read(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        recs = data.get("images") if isinstance(data, dict) else None
+        if not isinstance(recs, dict):
+            return {}
+        return {k: v for k, v in recs.items() if isinstance(k, str) and isinstance(v, dict)}
+
+    @staticmethod
+    def _key(path):
+        return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+    def find(self, path):
+        """The stored record for this raw file (by path, else by name, size and date), or None."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        rec = self.records.get(self._key(path))
+        if rec is None or rec.get("size") != st.st_size:
+            name = os.path.basename(path).lower()
+            hits = [r for r in self.records.values()
+                    if str(r.get("name", "")).lower() == name and r.get("size") == st.st_size
+                    and isinstance(r.get("mtime"), (int, float)) and abs(r["mtime"] - st.st_mtime) <= 2.0]
+            rec = max(hits, key=lambda r: r.get("saved", 0) if isinstance(r.get("saved"), (int, float)) else 0) \
+                if hits else None
+        return rec
+
+    @staticmethod
+    def unpack(rec):
+        """(Edit or None when the image was only rated, switched-off sections, rating, flag)."""
+        e = clean_edit(rec.get("edit"))
+        off = rec.get("off")
+        off = {k for k in off if isinstance(k, str) and k in SECTION_FIELDS} if isinstance(off, list) else set()
+        rating, flag = rec.get("rating", 0), rec.get("flag", 0)
+        rating = int(min(max(rating, 0), 5)) if isinstance(rating, int) and not isinstance(rating, bool) else 0
+        flag = flag if flag in (-1, 0, 1) and not isinstance(flag, bool) else 0
+        return e, (off if e is not None else set()), rating, flag
+
+    def lookup(self, path):
+        """(Edit, switched-off sections) stored for this raw file, or None."""
+        rec = self.find(path)
+        if rec is None:
+            return None
+        e, off, _rating, _flag = self.unpack(rec)
+        return None if e is None else (e, off)
+
+    @staticmethod
+    def record(entry, now=None):
+        """The stored form of one image: its edits (only once edited), rating and flag."""
+        st = os.stat(entry.path)
+        rec = {"name": os.path.basename(entry.path), "size": st.st_size, "mtime": st.st_mtime,
+               "saved": time.time() if now is None else now}
+        if entry.edited:
+            d = asdict(entry.edit)
+            d["crop"] = [float(v) for v in d["crop"]]
+            d["masks"] = list(d["masks"])
+            rec["edit"] = d
+            rec["off"] = sorted(entry.off)
+        if entry.rating:
+            rec["rating"] = int(entry.rating)
+        if entry.flag:
+            rec["flag"] = int(entry.flag)
+        return rec
+
+    def save(self, entries):
+        """Write the edits, ratings and flags of these images. What is in the file already
+        (other images, or another window's) is read again first and kept. An image that
+        is neither edited, rated nor flagged any more is dropped. False if the file cannot
+        be written."""
+        merged = self._read()
+        now = time.time()
+        for entry in entries:
+            key = self._key(entry.path)
+            try:
+                rec = self.record(entry, now)
+            except OSError:                       # the raw has gone (an unplugged drive): keep what is stored
+                continue
+            if "edit" in rec or "rating" in rec or "flag" in rec:
+                merged[key] = rec
+            else:
+                merged.pop(key, None)
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"version": self.VERSION, "app": APP_VERSION, "images": merged}, f,
+                          separators=(",", ":"))
+            os.replace(tmp, self.path)
+        except OSError:
+            return False
+        self.records = merged
+        return True
+
+
 def build_stylesheet():
     arrow = _arrow_image_path()
     a = APPEARANCE["accent"]
@@ -9680,16 +13864,17 @@ def build_stylesheet():
     # sets its padding, so every number box shows blank. Anchoring the hidden buttons to the
     # border gives the text its width back (with less left padding). Earlier Qt needs nothing.
     qt = tuple(int(p) for p in qVersion().split(".")[:2])
+    r8, r6 = int(round(rad(8.0))), int(round(rad(6.0)))
     spin_fix = ("QAbstractSpinBox::up-button, QAbstractSpinBox::down-button "
                 "{ width: 0px; subcontrol-origin: border; }" if qt >= (6, 12) else "")
     return f"""
-    QWidget {{ color: {TEXT}; font-size: 13px; }}
-    QToolTip {{ background: #1c1c20; color: {TEXT}; border: 1px solid rgba(255,255,255,40); padding: 4px 8px; }}
+    QWidget {{ color: {TEXT}; }}
+    QToolTip {{ background: #1e1e22; color: {TEXT}; border: 1px solid rgba(255,255,255,28); padding: 5px 9px; }}
     QLabel {{ background: transparent; }}
     QScrollArea {{ background: transparent; border: none; }}
     QScrollArea > QWidget > QWidget {{ background: transparent; }}
     QComboBox {{ background: rgba(0,0,0,92); border: none; border-top: 1px solid rgba(0,0,0,110);
-        border-bottom: 1px solid rgba(255,255,255,20); border-radius: 7px; padding: 0 8px; color: #f0f0f3; }}
+        border-bottom: 1px solid rgba(255,255,255,20); border-radius: {r8}px; padding: 0 8px; color: {TEXT}; }}
     QComboBox:hover {{ background: rgba(0,0,0,115); }}
     QComboBox:focus {{ border: 1px solid {a}; }}
     QComboBox:disabled {{ color: rgba(240,240,243,100); }}
@@ -9698,11 +13883,11 @@ def build_stylesheet():
     QComboBox QAbstractItemView {{ background: #222226; border: 1px solid rgba(255,255,255,30);
         selection-background-color: {a}; selection-color: #ffffff; outline: none; padding: 4px; }}
     QLineEdit, QAbstractSpinBox {{ background: rgba(0,0,0,92); border: none; border-top: 1px solid rgba(0,0,0,110);
-        border-bottom: 1px solid rgba(255,255,255,20); border-radius: 7px; padding: 0 8px; color: #f0f0f3;
+        border-bottom: 1px solid rgba(255,255,255,20); border-radius: {r8}px; padding: 0 8px; color: {TEXT};
         selection-background-color: {a}; }}
     QLineEdit:focus, QAbstractSpinBox:focus {{ border: 1px solid {a}; }}
     QLineEdit:disabled, QAbstractSpinBox:disabled {{ color: rgba(240,240,243,100); }}
-    QLineEdit#val {{ background: transparent; border: none; border-radius: 5px; padding: 0 3px; }}
+    QLineEdit#val {{ background: transparent; border: none; border-radius: {r6}px; padding: 0 4px; }}
     QLineEdit#val:hover {{ background: rgba(255,255,255,20); }}
     QLineEdit#val:focus {{ background: rgba(0,0,0,128); border: 1px solid {a}; }}
     {spin_fix}
@@ -9714,7 +13899,7 @@ def build_stylesheet():
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
     QScrollBar:horizontal {{ height: 0px; }}
     QMessageBox {{ background: #1b1b1f; }}
-    QMessageBox QPushButton {{ background: rgba(255,255,255,30); border: none; border-radius: 7px;
+    QMessageBox QPushButton {{ background: rgba(255,255,255,30); border: none; border-radius: {r8}px;
         padding: 6px 14px; min-width: 64px; }}
     QMessageBox QPushButton:hover {{ background: rgba(255,255,255,50); }}
     """
@@ -9744,8 +13929,26 @@ def _arrow_image_path():
 # Main window
 # ---------------------------------------------------------------------
 
+def open_error_text(path, exc):
+    """Why a file could not be opened, in plain words (the raw decoder reports bytes such as
+    b'Unsupported file format or not RAW file')."""
+    if not os.path.exists(path):
+        return "The file is not there any more. It may have been moved, renamed or deleted."
+    try:
+        if os.path.getsize(path) == 0:
+            return "The file is empty (0 bytes). It may not have finished copying from the card."
+    except OSError:
+        pass
+    detail = exc.args[0] if getattr(exc, "args", None) else exc
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", "replace")
+    detail = str(detail).strip() or type(exc).__name__
+    return ("This file could not be read as a Sony F828 raw file. It may be damaged, incomplete "
+            "or from another camera.\n\nDetails: " + detail)
+
+
 class MainWindow(QWidget):
-    LIB_W, DEV_W, TOP, GAP, STRIP_H = 268, 332, 50, 6, 60
+    LIB_W, DEV_W, TOP, GAP, STRIP_H = 272, 336, 56, 8, 64
 
     def __init__(self):
         super().__init__()
@@ -9768,10 +13971,13 @@ class MainWindow(QWidget):
         self._eff = self.edit            # the edit as rendered (sections switched off, Before)
         self._quarter = None             # 25% RGBE frame of the open image (DN)
         self._shown = None               # the picture currently on screen
+        self._shown_scope = None         # what the scope shows for it, worked out on a render thread
+        self._shown_cropping = False     # whether it is the whole frame for the crop tool
         self._shown_level = None         # ... and the preview level it was rendered at
         self._crop_size = (1, 1)
         self._token = 0                  # changes every time an image is opened
         self._gen = 0                    # changes every time the picture needs re-rendering
+        self._shown_gen = -1             # the newest change the picture on screen shows
         self._waiting = False            # a sharper render has been requested and not arrived yet
         self._loading = False
         self._loading_proof = False
@@ -9780,16 +13986,39 @@ class MainWindow(QWidget):
         level = str(self.settings.value("preview_level_v21", "full") or "full")
         self.preview_level = level if level in RESOLUTION_SCALE else "full"
         self.draft_on = str(self.settings.value("draft_v21", "true")).lower() != "false"
+        self.proof_compare = str(self.settings.value("proof_compare_v21", "false")).lower() == "true"
         self.lib_open = str(self.settings.value("library_open", "true")).lower() != "false"
         self.dev_open = str(self.settings.value("develop_open", "true")).lower() != "false"
         self.user_defaults = self._load_user_defaults()
+        self._sources, self._excluded, _last = self._load_library()   # remembered library
         self.cards_open = self._load_json("cards_open_v21", CARDS_OPEN_DEFAULT)
+        view = self._load_json("library_view_v21", {})
+        view = view if isinstance(view, dict) else {}
+        self.lib_show = view.get("show") if view.get("show") in [k for k, _l, _t in LIBRARY_SHOW] else "all"
+        self.lib_sort = view.get("sort") if view.get("sort") in [k for k, _l in LIBRARY_SORT] else "name"
+        self.lib_reverse = view.get("reverse") is True
+        self.presets = clean_presets(self._load_json("develop_presets_v21", []))
+        groups = self._load_json("copy_groups_v21", None)
+        # the last choice in Sync / Copy settings
+        self._copy_groups = set(sync_group_labels(groups)) if isinstance(groups, list) else None
+        self._copied = None                              # (Edit, groups, file name) after Copy settings
+        masking = self._load_json("masking_v21", {"overlay": True, "size": 50, "feather": 50})
+        self.mask_overlay = masking["overlay"]           # the red overlay on the selected mask (O)
+        self.brush = {"size": min(max(int(masking["size"]), 1), 100),
+                      "feather": min(max(int(masking["feather"]), 0), 100), "erase": False}
+        self.mask_sel = None                             # the selected mask of the open image
+        self._mask_path = None                           # ... and which image that was
         self.export_opts = self._load_export_options()
 
         self.renderer = PreviewRenderer()            # only ever used on the preview thread
         self.preview_worker = Worker(latest_only=True, parent=self)
         self.preview_worker.done.connect(self._preview_done)
         self.preview_worker.failed.connect(self._preview_failed)
+        self.draft_worker = Worker(latest_only=True, parent=self)   # 25% drafts, so sliders never wait
+        self.draft_worker.done.connect(self._draft_done)
+        self.draft_worker.failed.connect(self._draft_failed)
+        self._draft_busy = False         # a draft is being made, or drawn
+        self._draft_next = None          # the newest draft asked for meanwhile
         self.thumb_worker = Worker(parent=self)
         self.thumb_worker.done.connect(self._thumb_done)
         self._export_thread = None
@@ -9802,9 +14031,27 @@ class MainWindow(QWidget):
         self._history_timer.setSingleShot(True)
         self._history_timer.setInterval(450)
         self._history_timer.timeout.connect(self._commit_history)
+        self.edit_store = EditStore(edits_store_path())   # each image's edits, between launches
+        self._edits_timer = QTimer(self)             # saved after a short pause in editing
+        self._edits_timer.setSingleShot(True)
+        self._edits_timer.setInterval(800)
+        self._edits_timer.timeout.connect(self._save_edits)
+        self._edits_warned = False
+        self.taskbar = TaskbarProgress(self)          # the export's progress on the taskbar button (Windows)
+        self._taskbar_clear = QTimer(self)
+        self._taskbar_clear.setSingleShot(True)
+        self._taskbar_clear.setInterval(15000)
+        self._taskbar_clear.timeout.connect(lambda: self.taskbar.clear())
+        self._sort_timer = QTimer(self)              # dates arrive one by one: sort once they pause
+        self._sort_timer.setSingleShot(True)
+        self._sort_timer.setInterval(250)
+        self._sort_timer.timeout.connect(self._apply_sort)
 
         self._build_ui()
         self._connect()
+        self.app_switches["rate_clicks"].setEnabled(ratings_on())
+        if not ratings_on():
+            self._fill_library_choices()
         self.edit = self._eff = self._new_edit()
         self._load_controls()
         self._update_enabled()
@@ -9827,13 +14074,20 @@ class MainWindow(QWidget):
 
     def _load_appearance(self):
         stored = self._load_json("appearance_v21", APPEARANCE_DEFAULTS)
+        try:                                 # motion was a plain on/off switch before v21.0.4
+            raw = json.loads(self.settings.value("appearance_v21", "") or "{}")
+        except Exception:
+            raw = {}
+        stored["motion"] = motion_style(raw["motion"]) if isinstance(raw, dict) and "motion" in raw else "calm"
         if not QColor(stored.get("accent", "")).isValid():
             stored["accent"] = APPEARANCE_DEFAULTS["accent"]
         for key, lo, hi in (("panel_tint", 0, 90), ("bar_tint", 0, 90), ("card_shade", 0, 90), ("blur", 0, 24),
-                            ("refraction", 0, 100)):
+                            ("refraction", 0, 100), ("corners", 0, 150)):
             stored[key] = int(min(max(int(stored[key]), lo), hi))
         APPEARANCE.update(stored)
+        apply_corners()
         APPEARANCE_VERSION[0] += 1
+        _CALM[0] = motion_style() != "lively"
 
     def _save_appearance(self):
         self.settings.setValue("appearance_v21", json.dumps(APPEARANCE))
@@ -9884,6 +14138,10 @@ class MainWindow(QWidget):
             setattr(opts, key, int(min(max(int(getattr(opts, key)), lo), hi)))
         if opts.size_mode == "percent":
             opts.long_edge = min(opts.long_edge, 200)
+        if opts.suffix:                          # v21.0.9 and older: a fixed suffix after the raw's name
+            opts.name_template = (opts.name_template.strip() or "{name}") + opts.suffix
+            opts.suffix = ""
+        opts.name_template = opts.name_template.strip()[:120] or "{name}"
         return opts
 
     def _save_export_options(self):
@@ -9921,12 +14179,15 @@ class MainWindow(QWidget):
         self.hud.opts["bins"] = int(self.hud.opts["bins"]) if int(self.hud.opts["bins"]) in (64, 128, 256) else 256
         self.hud.opts["size"] = int(min(max(int(self.hud.opts["size"]), 70), 170))
         self.hud.opts["gain"] = int(min(max(int(self.hud.opts["gain"]), 20), 100))
+        for key in ("momentum", "glide", "bounce"):
+            self.hud.opts[key] = int(min(max(int(self.hud.opts[key]), 0), 100))
+        self.hud._tune_glide()
         self.hud._resize_to_fit()
         self.toast = Toast(self)
         self.toast.on_place = self._place_toast
-        self.panel_reveal = Reveal(self)
-        self.strip_reveal = Reveal(self)
-        self.hud_reveal = Reveal(self)
+        self.lib_slide = GlassSlide(self.lib_panel, self._glass_moved)
+        self.dev_slide = GlassSlide(self.dev_panel, self._glass_moved)
+        self.strip_slide = GlassSlide(self.strip, self._glass_moved)
         self._build_popovers()
         E, C = Qt.Edge, Qt.CursorShape
         self.grips = [Grip(self, E.LeftEdge, C.SizeHorCursor), Grip(self, E.RightEdge, C.SizeHorCursor),
@@ -9944,20 +14205,20 @@ class MainWindow(QWidget):
         h = QHBoxLayout(g)
         h.setContentsMargins(*margins)
         h.setSpacing(spacing)
-        g.setFixedHeight(38)
+        g.setFixedHeight(40)
         return g, h
 
     def _build_topbar(self):
         bar = TitleBar(self)
         lay = QHBoxLayout(bar)
-        lay.setContentsMargins(6, 6, 6, 0)
-        lay.setSpacing(6)
+        lay.setContentsMargins(8, 8, 8, 0)
+        lay.setSpacing(8)
         self._bar_layout = lay
         tb = lambda text="", icon=None, tip="", check=False: GlassButton(text, icon, "tb", tip, check)  # noqa: E731
 
         g, h = self._group(bar)
         self.btn_lib = tb("", "sidebar_l", "Library (Tab)", True)
-        self.btn_app = GlassButton("F828 Converter", None, "app", "Appearance and about")
+        self.btn_app = GlassButton("F828 Converter", None, "app", "Appearance, shortcuts and about  (Ctrl+,)")
         h.addWidget(self.btn_lib)
         h.addWidget(self.btn_app)
         lay.addWidget(g)
@@ -9965,9 +14226,13 @@ class MainWindow(QWidget):
 
         g, h = self._group(bar, (12, 0, 12, 0), 10)
         self.lbl_file = SLabel("No image", "hudb", wrap=False)
+        self.mark_view = MarkView()
         self.lbl_dims = SLabel("", "dim", wrap=False)
         self.lbl_flag = SLabel("", "accent", wrap=False)
+        self.lbl_flag.setMaximumWidth(300)                  # longer export preview lines are shortened with …
+        self.lbl_flag.setMinimumWidth(1)
         h.addWidget(self.lbl_file)
+        h.addWidget(self.mark_view)
         h.addWidget(self.lbl_dims)
         h.addWidget(self.lbl_flag)
         lay.addWidget(g)
@@ -9979,11 +14244,11 @@ class MainWindow(QWidget):
         self.sl_zoom.setFixedWidth(60)
         self.sl_zoom.setToolTip("Zoom (double-click: fit)")
         self.btn_zoom_in = tb("+", None, "Zoom in  (+)")
-        self.lbl_zoom = SLabel("–", "hud", wrap=False)
+        self.lbl_zoom = SLabel("", "hud", wrap=False)
         self.lbl_zoom.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.lbl_zoom.setFixedWidth(42)
         self.btn_fit = tb("Fit", None, "Fit the picture in the window  (F)", True)
-        self.btn_100 = tb("1:1", None, "One screen pixel per image pixel  (1)", True)
+        self.btn_100 = tb("1:1", None, "One screen pixel per image pixel  (Z switches with Fit)", True)
         self.btn_quality = tb("", "quality", "Preview quality", True)
         for w in (self.btn_zoom_out, self.sl_zoom, self.btn_zoom_in, self.lbl_zoom, self.btn_fit, self.btn_100):
             h.addWidget(w)
@@ -9997,9 +14262,11 @@ class MainWindow(QWidget):
         self.btn_pan = tb("", "move", "Move: drag to move around the picture, scroll to zoom  (V)", True)
         self.btn_crop = tb("", "crop", "Crop: drag the frame; switch tool to apply  (C)", True)
         self.btn_pick = tb("", "pick", "Pick white: click something that should be neutral grey  (W)", True)
+        self.btn_mask = tb("", "mask", "Masks: change part of the picture. Brush (K), linear gradient (M), "
+                                       "radial gradient (Shift+M)", True)
         self.btn_undo = tb("", "undo", "Undo  (Ctrl+Z)")
         self.btn_redo = tb("", "redo", "Redo  (Ctrl+Shift+Z)")
-        for w in (self.btn_pan, self.btn_crop, self.btn_pick):
+        for w in (self.btn_pan, self.btn_crop, self.btn_pick, self.btn_mask):
             h.addWidget(w)
         h.addWidget(GSep())
         h.addWidget(self.btn_undo)
@@ -10026,8 +14293,12 @@ class MainWindow(QWidget):
         g, h = self._group(bar)
         self.btn_scope = tb("", "scope", "Scope  (H)", True)
         self.btn_dev = tb("", "sidebar_r", "Develop panel  (Shift+Tab)", True)
+        # the Appearance menu also opens from the app name, but that hides in a narrow window
+        self.btn_settings = tb("", "settings", "Appearance, shortcuts and about  (Ctrl+,)", True)
         h.addWidget(self.btn_scope)
         h.addWidget(self.btn_dev)
+        h.addWidget(GSep())
+        h.addWidget(self.btn_settings)
         lay.addWidget(g)
         self.grp_panels = g
 
@@ -10042,10 +14313,10 @@ class MainWindow(QWidget):
     def _build_library(self):
         panel = GlassPanel("panel", self)
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(7, 7, 7, 1)
+        lay.setContentsMargins(8, 8, 8, 0)
         lay.setSpacing(0)
 
-        card, cl = make_card(spacing=7, margins=(8, 10, 8, 8))
+        card, cl = make_card(spacing=8, margins=(8, 12, 8, 8))
         head = QHBoxLayout()
         head.setContentsMargins(4, 0, 4, 0)
         head.setSpacing(8)
@@ -10056,7 +14327,10 @@ class MainWindow(QWidget):
         self.btn_add_files = GlassButton("Add files…", None, "btn", "Ctrl+O")
         self.btn_add_folder = GlassButton("Add folder…", None, "btn", "Ctrl+Shift+O")
         cl.addLayout(hrow(self.btn_add_files, self.btn_add_folder, stretch={0: 1, 1: 1}))
-        self.sw_subfolders = SwitchRow("Include subfolders", False, style="muted")
+        self.sw_subfolders = SwitchRow("Include subfolders", self.settings.value("include_subfolders_v21", "0") == "1",
+                                       style="muted")
+        self.sw_subfolders.toggled.connect(
+            lambda on: self.settings.setValue("include_subfolders_v21", "1" if on else "0"))
         self.sw_subfolders.setMinimumHeight(22)
         self.sw_subfolders.layout().setContentsMargins(4, 0, 0, 0)
         cl.addWidget(self.sw_subfolders)
@@ -10065,11 +14339,24 @@ class MainWindow(QWidget):
         self.edit_filter.setClearButtonEnabled(True)
         self.edit_filter.setFixedHeight(28)
         cl.addWidget(self.edit_filter)
+        self.cmb_show = combo_box([(k, label) for k, label, _t in LIBRARY_SHOW],
+                                  "Show only some images: by flag (P picks, X rejects), by rating (keys 0 to 5) "
+                                  "or by whether they are edited")
+        self.cmb_sort = combo_box(LIBRARY_SORT, "The order of the library and the filmstrip")
+        self.cmb_show.setCurrentIndex(max(0, self.cmb_show.findData(self.lib_show)))
+        self.cmb_sort.setCurrentIndex(max(0, self.cmb_sort.findData(self.lib_sort)))
+        self.btn_sort_dir = GlassButton("", "sort", "ib", "Reverse the order", True)
+        self.btn_sort_dir.setChecked(self.lib_reverse)
+        cl.addLayout(hrow(self.cmb_show, self.cmb_sort, self.btn_sort_dir, spacing=4, stretch={0: 1, 1: 1}))
         lay.addWidget(card)
 
-        card, cl = make_card(spacing=0, margins=(6, 6, 2, 6))
+        card, cl = make_card(spacing=0, margins=(4, 4, 0, 4))
         self.list = QListWidget()
-        self.list.setItemDelegate(LibraryDelegate(self.list))
+        delegate = LibraryDelegate(self.list)
+        delegate.marks = self._marks
+        delegate.on_rate = lambda path, n: self._set_rating(n, [path])
+        delegate.on_flag = lambda path, f: self._set_flag(f, [path])
+        self.list.setItemDelegate(delegate)
         self.list.setIconSize(QSize(56, 42))
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -10078,48 +14365,50 @@ class MainWindow(QWidget):
         self.list.viewport().setAutoFillBackground(False)
         self.list.setFrameShape(QFrame.Shape.NoFrame)
         cl.addWidget(self.list, 1)
-        self.lbl_empty_lib = SLabel("Nothing here yet. Add files or a folder, or drop them anywhere in the "
-                                    "window.", "note")
+        self.lbl_empty_lib = SLabel("No images yet.", "note")
         self.lbl_empty_lib.setContentsMargins(8, 8, 8, 8)
         cl.addWidget(self.lbl_empty_lib)
         lay.addWidget(card, 1)
 
-        card, cl = make_card(spacing=6, margins=(6, 6, 6, 6))
+        card, cl = make_card(spacing=4, margins=(4, 4, 4, 4))
         self.batch_row = QWidget()
         br = QHBoxLayout(self.batch_row)
-        br.setContentsMargins(6, 0, 0, 0)
-        br.setSpacing(6)
+        br.setContentsMargins(8, 0, 0, 4)
+        br.setSpacing(4)
         self.lbl_ticked = SLabel("", "text", wrap=False)
-        self.lbl_ticked.setFont(ui_font(12.0, 600))
+        self.lbl_ticked.setFont(ui_font(13.0, 500))
         self.btn_sync = GlassButton("Sync edits…", None, "btn", "Copy this image's edits to the ticked images")
         self.btn_export_checked = GlassButton("Export…", None, "btn", "Export the ticked images  (Ctrl+Shift+E)")
         br.addWidget(self.lbl_ticked, 1)
         br.addWidget(self.btn_sync)
         br.addWidget(self.btn_export_checked)
         cl.addWidget(self.batch_row)
-        self.btn_check_all = GlassButton("Tick all", None, "flat")
-        self.btn_check_none = GlassButton("Untick all", None, "flat")
+        # one button ticks every image shown, or unticks them once they all are
+        self.btn_check_all = GlassButton("Tick all", None, "flat", "Tick every image in the list (or every "
+                                                                     "image the filter shows)")
         self.btn_remove = GlassButton("Remove", None, "flat",
                                       "Remove the highlighted images from this list (files are not deleted)")
-        cl.addLayout(hrow(self.btn_check_all, self.btn_check_none, self.btn_remove, spacing=4,
-                          stretch={0: 1, 1: 1, 2: 1}))
+        cl.addLayout(hrow(self.btn_check_all, self.btn_remove, spacing=4, stretch={0: 1, 1: 1}))
         lay.addWidget(card)
         return panel
 
     def _build_inspector(self):
         panel = GlassPanel("panel", self)
         outer = QVBoxLayout(panel)
-        outer.setContentsMargins(7, 7, 7, 7)
+        outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(0)
 
         head = Card()
-        head.setFixedHeight(38 + Card.SHADOW)
+        head.setFixedHeight(40 + Card.SHADOW)
         hl = QHBoxLayout(head)
         hl.setContentsMargins(12, 0, 6, Card.SHADOW)
         hl.setSpacing(2)
         hl.addWidget(SLabel("Develop", "title", wrap=False), 1)
+        self.btn_presets = GlassButton("Presets", None, "flat", "Saved settings to apply in one click, and copy "
+                                                                 "and paste settings", True)
         self.btn_reset = GlassButton("Reset edits", None, "flat", "Back to the defaults for new images")
         self.btn_defaults = GlassButton("", "more", "ib", "Defaults for new images", True)
+        hl.addWidget(self.btn_presets)
         hl.addWidget(self.btn_reset)
         hl.addWidget(self.btn_defaults)
         outer.addWidget(head)
@@ -10155,8 +14444,41 @@ class MainWindow(QWidget):
         self.lbl_render.hide()
         c.addWidget(self.lbl_render)
 
+        def basic(title, tip):
+            sl = ParamSlider(title, -100, 100, 0, step=1.0, style="centered", tip=tip)
+            c.addWidget(sl)
+            return sl
+
+        # IDC's own contrast and saturation sit with the colour rendering, as in IDC (v21.0.13)
+        self.sl_contrast = basic(
+            "Contrast", "Image Data Converter's contrast, worked out exactly as IDC does it: brightness is pulled "
+                        "towards Sony's own S curve (+) or flat curve (-). Colours keep their colour differences, "
+                        "so darkened tones stay rich.")
+        self.sl_saturation = basic(
+            "Saturation", "Image Data Converter's saturation, worked out exactly as IDC does it: the camera's "
+                          "colour-difference gains are moved towards their maximum (+) or towards zero (-100 = "
+                          "black and white). As in IDC, + is strong: +10 is about a quarter more colour.")
+
+        # tone curve (v21.0.13): IDC's tone curve palette
+        c = card("curve", "Tone curve")
+        self.seg_curve = SegmentedControl([(label, key) for key, label in TONE_CURVE_CHANNELS], "y")
+        self.seg_curve.setToolTip("Which curve to edit: brightness (IDC's Y curve, which leaves colours as they "
+                                  "are), or the red, green or blue curve")
+        c.addWidget(self.seg_curve)
+        self.curve_editor = CurveEditor()
+        ce = QWidget()
+        cl = QVBoxLayout(ce)
+        cl.setContentsMargins(0, 4, 0, 2)
+        cl.addWidget(self.curve_editor)
+        c.addWidget(ce)
+        self.lbl_curve = muted_label("")
+        self.btn_curve_reset = GlassButton("Reset curve", None, "flat", "Make this curve a straight line again")
+        r = hrow(self.lbl_curve, self.btn_curve_reset, stretch={0: 1})
+        r.setContentsMargins(0, 0, 0, 2)
+        c.addLayout(r)
+
         # white balance
-        c = card("wb", "White Balance")
+        c = card("wb", "White balance")
         self.cmb_wb = combo_box([(key, label) for label, key, _tt in WB_PRESETS],
                                 "With Sony colour, Daylight, Cloudy, Shade, Tungsten, Fluorescent and Flash "
                                 "are Image Data Converter's own presets, exactly as it applies them.")
@@ -10181,17 +14503,25 @@ class MainWindow(QWidget):
         self.lbl_asshot.hide()
         c.addWidget(self.lbl_asshot)
 
-        # light
-        c = card("light", "Light")
+        # tone (the light card)
+        c = card("light", "Tone")
         self.sl_exp = ParamSlider("Exposure", -5.0, 5.0, 0.0, step=0.1, decimals=1, suffix=" EV", style="centered")
         c.addWidget(self.sl_exp)
+        self.sl_tone_hi = basic("Highlights", "Brightens (+) or darkens (-) the bright areas, judged by the "
+                                              "brightness around each pixel so detail inside them stays.")
+        self.sl_tone_sh = basic("Shadows", "Brightens (+) or darkens (-) the dark areas, judged by the brightness "
+                                           "around each pixel so detail inside them stays.")
+        self.sl_whites = basic("Whites", "Moves the white end of the tone range: + brightens the brightest tones "
+                                         "(towards white), - holds them back.")
+        self.sl_blacks = basic("Blacks", "Moves the black end of the tone range: - deepens the darkest tones "
+                                         "(towards black), + lifts them.")
         self.sl_black = ParamSlider("Black point", 0, 500, 0, step=1.0,
                                     tip="Neutral black point (equal in R, G and B).")
         c.addWidget(self.sl_black)
         self.sw_rolloff = SwitchRow("Highlight soft roll-off", False,
                                     "Eases the brightest tones into white instead of clipping them. The Sony "
                                     "colour modes have their own highlight shoulder, so it is only used with "
-                                    "Adobe-style colour.")
+                                    "Adobe-style colour.", off_note="Adobe-style only")
         c.addWidget(self.sw_rolloff)
         self.sw_highlights = SwitchRow(
             "Highlight reconstruction", False,
@@ -10202,8 +14532,20 @@ class MainWindow(QWidget):
         self.sw_ir = SwitchRow("IR false colour (Aerochrome)", False)
         c.addWidget(self.sw_ir)
 
+        # presence
+        c = card("presence", "Presence")
+        self.sl_texture = basic("Texture", "Fine detail such as foliage, fabric or skin: + brings it out, - "
+                                           "smooths it. Edges and noise are left mostly alone.")
+        self.sl_clarity = basic("Clarity", "Local contrast in the mid-tones: + adds punch, - softens. Strong "
+                                           "edges are kept, so no halos.")
+        self.sl_dehaze = basic("Dehaze", "Removes haze, mist or glare (+), or adds a veil of it (-). The haze's "
+                                         "colour is taken from the picture itself.")
+
+        # masks (v21.0.11)
+        self._build_masks(card("masks", "Masks", tip="Turn every mask off without losing them"))
+
         # crop
-        c = card("crop", "Crop and Straighten")
+        c = card("crop", "Crop and straighten")
         self.btn_ccw = GlassButton("", "rot_l", "btn", "Rotate 90° left  (Shift+R)")
         self.btn_cw = GlassButton("", "rot_r", "btn", "Rotate 90° right  (R)")
         self.btn_fliph = GlassButton("", "flip_h", "btn", "Mirror left-right")
@@ -10217,7 +14559,7 @@ class MainWindow(QWidget):
         w = QWidget()
         w.setLayout(labelled_row("Shape", self.cmb_aspect))
         w.layout().setContentsMargins(0, 0, 0, 0)
-        w.setMinimumHeight(30)
+        w.setMinimumHeight(32)
         c.addWidget(w)
         self.sl_straighten = ParamSlider("Straighten", -20.0, 20.0, 0.0, step=0.1, decimals=1,
                                          suffix="°", style="centered",
@@ -10235,7 +14577,7 @@ class MainWindow(QWidget):
         c.addWidget(self.lbl_crop)
 
         # lens
-        c = card("lens", "Lens Corrections")
+        c = card("lens", "Lens corrections")
         lab = SLabel("Chromatic aberration", "text", wrap=False)
         self.btn_auto_ca = GlassButton("Auto", None, "btn",
                                        "Measure the colour fringing from the picture itself and correct it")
@@ -10264,7 +14606,7 @@ class MainWindow(QWidget):
         c.addWidget(self.sl_defringe)
 
         # noise
-        c = card("noise", "Noise Reduction")
+        c = card("noise", "Noise reduction")
         self.sl_chroma_nr = ParamSlider(
             "Colour noise", 0, 100, 0,
             tip="Smooths the coloured speckles and blotches of noise, guided by the picture's own edges so "
@@ -10272,11 +14614,13 @@ class MainWindow(QWidget):
         c.addWidget(self.sl_chroma_nr)
 
         # sensor
-        c = card("sensor", "Sensor (Advanced)")
+        c = card("sensor", "Sensor (advanced)")
         self.cmb_demosaic = combo_box([(key, text.replace("  ", " ")) for text, key in DEMOSAIC_MODES
                                        if key != "idc" or idc_demosaic_available()])
         self.cmb_demosaic.setToolTip(
             "How the full-colour picture is rebuilt from the sensor's RGBE mosaic.\n"
+            "Gradient: the sharpest. Fills each colour along edges, judged from the green and emerald "
+            "photosites together (they sit like green on an ordinary sensor). Takes several seconds at 100 %.\n"
             "Edge-aware: follows edges in every colour. A little more fine detail than IDC, but more "
             "colour noise and some colour fringing on fine lines.\n"
             "IDC: Sony Image Data Converter's own method, recreated. Smooth colour planes "
@@ -10287,7 +14631,7 @@ class MainWindow(QWidget):
         w = QWidget()
         w.setLayout(labelled_row("Demosaic", self.cmb_demosaic))
         w.layout().setContentsMargins(0, 0, 0, 0)
-        w.setMinimumHeight(30)
+        w.setMinimumHeight(32)
         c.addWidget(w)
         self.lbl_demosaic = muted_label("")
         c.addWidget(self.lbl_demosaic)
@@ -10303,7 +14647,7 @@ class MainWindow(QWidget):
         w = QWidget()
         w.setLayout(labelled_row("Black level", self.cmb_black))
         w.layout().setContentsMargins(0, 0, 0, 0)
-        w.setMinimumHeight(30)
+        w.setMinimumHeight(32)
         c.addWidget(w)
         self.sw_black_table = SwitchRow("Show the measured levels", False)
         c.addWidget(self.sw_black_table)
@@ -10313,7 +14657,7 @@ class MainWindow(QWidget):
         self._update_demosaic_note()
 
         # info
-        c = card("info", "Image Info", switchable=False, resettable=False)
+        c = card("info", "Image info", switchable=False, resettable=False)
         self.lbl_info = muted_label("No image loaded")
         self.lbl_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         c.addWidget(self.lbl_info)
@@ -10330,11 +14674,86 @@ class MainWindow(QWidget):
         outer.addLayout(foot)
         return panel
 
+    MASK_TIPS = {
+        "exposure": "Brightens (+) or darkens (-) where the mask reaches.",
+        "contrast": "More (+) or less (-) contrast where the mask reaches.",
+        "highlights": "Brightens (+) or darkens (-) the bright areas the mask reaches.",
+        "shadows": "Brightens (+) or darkens (-) the dark areas the mask reaches.",
+        "whites": "Moves the white end of the tone range where the mask reaches.",
+        "blacks": "Moves the black end of the tone range where the mask reaches.",
+        "temp": "Warmer (+) or cooler (-) where the mask reaches.",
+        "tint": "More magenta (+) or greener (-) where the mask reaches.",
+        "saturation": "More (+) or less (-) colour where the mask reaches.",
+        "texture": "Brings out (+) or smooths (-) fine detail where the mask reaches.",
+        "clarity": "Mid-tone local contrast where the mask reaches: + adds punch, - softens.",
+        "dehaze": "Removes (+) or adds (-) haze where the mask reaches.",
+    }
+
+    def _build_masks(self, c):
+        """The Masks section: add a brush or a gradient, the list of masks, and the
+        selected mask's settings and adjustments."""
+        self.btn_mask_brush = GlassButton("Brush", "brush", "btn", "Paint where the change goes  (K)", True)
+        self.btn_mask_linear = GlassButton("Linear", "linear", "btn", "A gradient: drag from where the change "
+                                           "is full to where it fades out  (M)", True)
+        self.btn_mask_radial = GlassButton("Radial", "radial", "btn", "An oval: drag outwards from its middle  "
+                                           "(Shift+M)", True)
+        r = hrow(self.btn_mask_brush, self.btn_mask_linear, self.btn_mask_radial, stretch={0: 1, 1: 1, 2: 1})
+        r.setContentsMargins(0, 1, 0, 3)
+        c.addLayout(r)
+        self.mask_rows = QWidget()
+        self.mask_rows_lay = QVBoxLayout(self.mask_rows)
+        self.mask_rows_lay.setContentsMargins(0, 2, 0, 2)
+        self.mask_rows_lay.setSpacing(2)
+        self._mask_rows_sig = None
+        c.addWidget(self.mask_rows)
+        self.lbl_mask_hint = muted_label("")
+        self.lbl_mask_hint.hide_when_empty = True
+        c.addWidget(self.lbl_mask_hint)
+
+        self.mask_detail = QWidget()
+        d = QVBoxLayout(self.mask_detail)
+        d.setContentsMargins(0, 0, 0, 0)
+        d.setSpacing(0)
+        self.sw_mask_overlay = SwitchRow("Show overlay", self.mask_overlay,
+                                         "Tint what the selected mask covers red  (O)")
+        d.addWidget(self.sw_mask_overlay)
+        self.sw_mask_invert = SwitchRow("Invert", False, "Change everything the mask does not cover instead")
+        d.addWidget(self.sw_mask_invert)
+        self.mask_brush_box = QWidget()
+        b = QVBoxLayout(self.mask_brush_box)
+        b.setContentsMargins(0, 0, 0, 0)
+        b.setSpacing(0)
+        self.seg_brush = SegmentedControl([("Paint", "paint"), ("Erase", "erase")], "paint")
+        self.seg_brush.setToolTip("Erase takes paint away. Holding Alt while you paint erases too.")
+        b.addLayout(labelled_row("Brush", self.seg_brush))
+        self.sl_brush_size = ParamSlider("Size", 1, 100, self.brush["size"], tip="How wide the brush is. "
+                                         "[ makes it smaller, ] larger.")
+        b.addWidget(self.sl_brush_size)
+        self.sl_brush_feather = ParamSlider("Feather", 0, 100, self.brush["feather"],
+                                            tip="How softly the brush's edge fades out. For the next strokes.")
+        b.addWidget(self.sl_brush_feather)
+        d.addWidget(self.mask_brush_box)
+        self.sl_mask_feather = ParamSlider("Feather", 0, 100, 50, tip="How softly the oval fades out towards "
+                                                                       "its edge.")
+        d.addWidget(self.sl_mask_feather)
+        self.mask_sliders = {}
+        for key, title, lo, hi in MASK_ADJ:
+            if key == "exposure":
+                sl = ParamSlider(title, lo, hi, 0.0, step=0.05, decimals=2, suffix=" EV", style="centered",
+                                 tip=self.MASK_TIPS[key])
+            else:
+                sl = ParamSlider(title, lo, hi, 0, step=1.0, style=key if key in ("temp", "tint") else "centered",
+                                 tip=self.MASK_TIPS[key])
+            self.mask_sliders[key] = sl
+            d.addWidget(sl)
+        c.addWidget(self.mask_detail)
+        self.mask_detail.hide()
+
     def _build_strip(self):
         strip = GlassPanel("strip", self)
         lay = QHBoxLayout(strip)
-        lay.setContentsMargins(12, 9, 12, 9)
-        lay.setSpacing(9)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
         self.btn_strip_add = GlassButton("+", None, "tb", "Add files…  (Ctrl+O)")
         lay.addWidget(self.btn_strip_add)
         self.rail = ThumbRail()
@@ -10381,6 +14800,10 @@ class MainWindow(QWidget):
                                         "'What the compression changed' shows the difference between the "
                                         "compressed file and the same pixels uncompressed, 8 times brighter")
         pop.lay.addLayout(labelled_row("Show", self.cmb_proof_view))
+        self.sw_proof_compare = SwitchRow("Compare with the preview", self.proof_compare,
+                                          "A slider on the picture: the preview on its left, the export on its "
+                                          "right. Drag it to compare; double-click it to centre it.")
+        pop.lay.addWidget(self.sw_proof_compare)
         self.lbl_proof_opts = muted_label("")
         pop.lay.addWidget(self.lbl_proof_opts)
         self.lbl_proof = muted_label("")
@@ -10402,6 +14825,22 @@ class MainWindow(QWidget):
         pop.lay.addWidget(muted_label("Reset edits returns an image to these. Crop and straighten are never "
                                       "saved as defaults."))
         self.pop_defaults = pop
+
+        # develop presets, copy and paste (v21.0.10)
+        pop = Popover(self, 292, "Presets")
+        self.preset_rows = QWidget()
+        self.preset_rows_lay = QVBoxLayout(self.preset_rows)
+        self.preset_rows_lay.setContentsMargins(0, 0, 0, 0)
+        self.preset_rows_lay.setSpacing(2)
+        pop.lay.addWidget(self.preset_rows)
+        self.btn_save_preset = GlassButton("Save current settings as a preset…", None, "btn")
+        pop.lay.addWidget(self.btn_save_preset)
+        self.btn_copy_settings = GlassButton("Copy settings…", None, "flat", "Ctrl+Shift+C")
+        self.btn_paste_settings = GlassButton("Paste settings", None, "flat", "Ctrl+Shift+V")
+        pop.lay.addLayout(hrow(self.btn_copy_settings, self.btn_paste_settings, spacing=4, stretch={0: 1, 1: 1}))
+        pop.lay.addWidget(muted_label("A preset or a paste changes the open image, or every highlighted image "
+                                      "while the library shows more than one."))
+        self.pop_presets = pop
 
         # scope options
         pop = Popover(self, 286, "Scope options")
@@ -10432,8 +14871,26 @@ class MainWindow(QWidget):
         self.sw_scope_grat = SwitchRow("Graticule", True)
         ol.addWidget(self.sw_scope_grat)
         pop.lay.addWidget(self.scope_other_rows)
+        cap = SLabel("Moving it", "muted", wrap=False)
+        cap.setFont(ui_font(12.0, 500))
+        cap.setContentsMargins(0, 8, 0, 2)
+        pop.lay.addWidget(cap)
+        self.sw_scope_flick = SwitchRow("Flick to a corner", True,
+                                        "Let go while the scope is still moving and it glides on to the corner "
+                                        "it was heading for. Off: it goes to the corner nearest where you let go")
+        pop.lay.addWidget(self.sw_scope_flick)
+        self.sl_scope_momentum = ParamSlider("Momentum", 0, 100, SCOPE_DEFAULTS["momentum"], step=5, suffix="%",
+                                             tip="How far a flick carries it: higher reaches a far corner with "
+                                                 "a gentler flick")
+        pop.lay.addWidget(self.sl_scope_momentum)
+        self.sl_scope_glide = ParamSlider("Glide speed", 0, 100, SCOPE_DEFAULTS["glide"], step=5, suffix="%",
+                                          tip="How quickly it settles into its corner")
+        pop.lay.addWidget(self.sl_scope_glide)
+        self.sl_scope_bounce = ParamSlider("Bounce", 0, 100, SCOPE_DEFAULTS["bounce"], step=5, suffix="%",
+                                           tip="How far it overshoots its corner and springs back")
+        pop.lay.addWidget(self.sl_scope_bounce)
         cap = SLabel("Advanced", "muted", wrap=False)
-        cap.setFont(ui_font(12.0, 600))
+        cap.setFont(ui_font(12.0, 500))
         cap.setContentsMargins(0, 8, 0, 2)
         pop.lay.addWidget(cap)
         self.cmb_scope_type = combo_box([(t, t) for t in SCOPE_TYPES])
@@ -10461,18 +14918,33 @@ class MainWindow(QWidget):
         self.app_sliders = {}
         for key, label, hi, suffix in (("panel_tint", "Panel glass", 90, "%"), ("bar_tint", "Toolbar glass", 90, "%"),
                                        ("card_shade", "Card shade", 90, "%"), ("blur", "Blur", 24, " px"),
-                                       ("refraction", "Edge refraction", 100, "%")):
-            s = ParamSlider(label, 0, hi, APPEARANCE_DEFAULTS[key], step=5 if key == "refraction" else 1,
-                            suffix=suffix, label_width=104)
+                                       ("refraction", "Edge refraction", 100, "%"),
+                                       ("corners", "Corner radius", 150, "%")):
+            s = ParamSlider(label, 0, hi, APPEARANCE_DEFAULTS[key], step=5 if key in ("refraction", "corners") else 1,
+                            suffix=suffix, label_width=104,
+                            tip="How round the corners of panels, cards, menus and buttons are: 100 % is the "
+                                "original roundness, 75 % the standard. Switches and knobs stay round."
+                            if key == "corners" else "")
             s.set_value(APPEARANCE[key])
             s.changed.connect(lambda v, key=key: self._set_appearance(**{key: int(round(v))}))
             pop.lay.addWidget(s)
             self.app_sliders[key] = s
+        self.seg_motion = SegmentedControl([("Calm", "calm"), ("Lively", "lively"), ("Off", "off")],
+                                           motion_style())
+        self.seg_motion.setToolTip("Calm eases things into place, Lively adds jelly springs. "
+                                   "Motion is always off while Windows' animation effects are off.")
+        pop.lay.addLayout(labelled_row("Motion", self.seg_motion, 104))
         self.app_switches = {}
-        for key, label, tip in (("ambient", "Ambient light", "The picture's colours glow softly around it"),
+        for key, label, tip in (("ambient", "Ambient light", "A soft, mostly neutral glow from the picture "
+                                                             "around it and under the glass"),
                                 ("filmstrip", "Filmstrip", "Thumbnails along the bottom while the library is hidden"),
-                                ("motion", "Motion", "Spring animations (also off when Windows' animation "
-                                                     "effects are off)"),
+                                ("ratings", "Ratings and flags", "Stars and pick / reject flags in the library, the "
+                                                                 "filmstrip and the top bar, and the keys 0 to 5, P, X "
+                                                                 "and U. Off hides them and the keys do nothing; "
+                                                                 "nothing is lost"),
+                                ("rate_clicks", "Rate by clicking the stars", "Click the stars or the flag under the "
+                                                                              "open image's name in the library. A "
+                                                                              "click on another image only opens it"),
                                 ("native_frame", "Standard title bar", "Use the normal Windows title bar instead "
                                                                        "of the built-in one (applies at once)")):
             s = SwitchRow(label, bool(APPEARANCE[key]), tip)
@@ -10480,8 +14952,9 @@ class MainWindow(QWidget):
             pop.lay.addWidget(s)
             self.app_switches[key] = s
         self.btn_app_reset = GlassButton("Reset appearance", None, "flat")
-        pop.lay.addWidget(self.btn_app_reset)
-        about = muted_label(f"F828 Converter v{APP_VERSION}  ·  github.com/wuvshroom\n"
+        self.btn_app_keys = GlassButton("Keyboard shortcuts", None, "flat", "F1")
+        pop.lay.addLayout(hrow(self.btn_app_reset, self.btn_app_keys, spacing=4, stretch={0: 1, 1: 1}))
+        about = muted_label(f"F828 Converter v{APP_VERSION}\ngithub.com/wuvshroom\n"
                             "PolyForm Noncommercial 1.0.0")
         pop.lay.addWidget(about)
         self.pop_appearance = pop
@@ -10495,10 +14968,12 @@ class MainWindow(QWidget):
         self.empty.btn_folder.clicked.connect(self._add_folder)
         self.btn_strip_add.clicked.connect(self._add_files)
         self.edit_filter.textChanged.connect(self._apply_filter)
+        self.cmb_show.currentIndexChanged.connect(self._library_view_changed)
+        self.cmb_sort.currentIndexChanged.connect(self._library_view_changed)
+        self.btn_sort_dir.clicked.connect(self._library_view_changed)
         self.list.currentItemChanged.connect(self._current_item_changed)
         self.list.itemChanged.connect(self._update_counts)
-        self.btn_check_all.clicked.connect(lambda *_: self._tick_all(True))
-        self.btn_check_none.clicked.connect(lambda *_: self._tick_all(False))
+        self.btn_check_all.clicked.connect(lambda *_: self._tick_all(not self._all_shown_ticked()))
         self.btn_remove.clicked.connect(self._remove_selected)
         self.rail.openRequested.connect(self._open_from_strip)
 
@@ -10514,6 +14989,12 @@ class MainWindow(QWidget):
         self.sl_tint.changed.connect(self._temp_tint_changed)
         self.sl_exp.changed.connect(self._tone_changed)
         self.sl_black.changed.connect(self._tone_changed)
+        for sl in self._basic_sliders().values():
+            sl.changed.connect(self._tone_changed)
+        self.seg_curve.changed.connect(self._curve_channel_changed)
+        self.curve_editor.changed.connect(self._curve_changed)
+        self.curve_editor.picked.connect(self._update_curve_label)
+        self.btn_curve_reset.clicked.connect(lambda *_: self.curve_editor.reset_channel())
         self.sw_rolloff.toggled.connect(self._tone_changed)
         self.sw_highlights.toggled.connect(self._tone_changed)
         self.sw_ir.toggled.connect(self._tone_changed)
@@ -10542,6 +15023,18 @@ class MainWindow(QWidget):
         self.btn_pan.clicked.connect(lambda *_: self._set_tool("pan"))
         self.btn_crop.clicked.connect(lambda *_: self._set_tool("crop"))
         self.btn_pick.clicked.connect(lambda *_: self._set_tool("pick"))
+        self.btn_mask.clicked.connect(lambda *_: self._set_tool("mask"))
+        self.btn_mask_brush.clicked.connect(lambda *_: self._mask_start("brush"))
+        self.btn_mask_linear.clicked.connect(lambda *_: self._mask_start("linear"))
+        self.btn_mask_radial.clicked.connect(lambda *_: self._mask_start("radial"))
+        self.sw_mask_overlay.toggled.connect(self._overlay_toggled)
+        self.sw_mask_invert.toggled.connect(self._mask_invert)
+        self.seg_brush.changed.connect(self._brush_changed)
+        self.sl_brush_size.changed.connect(self._brush_changed)
+        self.sl_brush_feather.changed.connect(self._brush_changed)
+        self.sl_mask_feather.changed.connect(self._mask_feather)
+        for key, sl in self.mask_sliders.items():
+            sl.changed.connect(lambda v, key=key: self._mask_adjusted(key, v))
         self.btn_undo.clicked.connect(self._undo)
         self.btn_redo.clicked.connect(self._redo)
         self.btn_zoom_in.clicked.connect(lambda *_: c.zoom_step(+1))
@@ -10557,7 +15050,8 @@ class MainWindow(QWidget):
         self.btn_lib.clicked.connect(lambda *_: self._set_lib_open(self.btn_lib.isChecked()))
         self.btn_dev.clicked.connect(lambda *_: self._set_dev_open(self.btn_dev.isChecked()))
         self.btn_scope.clicked.connect(lambda *_: self._set_scope_visible(self.btn_scope.isChecked()))
-        self.btn_app.clicked.connect(self._open_appearance_menu)
+        self.btn_app.clicked.connect(lambda *_: self._open_appearance_menu(source="app"))
+        self.btn_settings.clicked.connect(lambda *_: self._open_appearance_menu(source="gear"))
         self.btn_min.clicked.connect(self.showMinimized)
         self.btn_max.clicked.connect(self.toggle_maximized)
         self.btn_close.clicked.connect(self.close)
@@ -10567,10 +15061,16 @@ class MainWindow(QWidget):
         self.btn_full.clicked.connect(self._full_quality)
         self.cmb_proof_fmt.currentIndexChanged.connect(self._proof_format_changed)
         self.sl_proof_q.changed.connect(self._proof_quality_changed)
-        self.cmb_proof_view.currentIndexChanged.connect(lambda *_: self._request_proof())
+        self.cmb_proof_view.currentIndexChanged.connect(lambda *_: (self._sync_compare(), self._request_proof()))
+        self.sw_proof_compare.toggled.connect(self._proof_compare_toggled)
         self.btn_export_settings.clicked.connect(self._export_settings)
+        self.btn_presets.clicked.connect(self._open_presets_menu)
+        self.btn_save_preset.clicked.connect(self._save_preset)
+        self.btn_copy_settings.clicked.connect(self._copy_settings)
+        self.btn_paste_settings.clicked.connect(self._paste_settings)
         for pop, btn in ((self.pop_quality, self.btn_quality), (self.pop_proof, self.btn_proof_menu),
-                         (self.pop_defaults, self.btn_defaults)):
+                         (self.pop_defaults, self.btn_defaults), (self.pop_appearance, self.btn_settings),
+                         (self.pop_presets, self.btn_presets)):
             pop.closed.connect(lambda btn=btn: btn.setChecked(False))
 
         self.hud.optionsRequested.connect(self._open_scope_menu)
@@ -10582,16 +15082,28 @@ class MainWindow(QWidget):
         self.seg_scope_bins.changed.connect(lambda k: self._scope_option(bins=int(k)))
         self.sw_scope_clip.toggled.connect(lambda on: self._scope_option(clip=bool(on)))
         self.sw_scope_grat.toggled.connect(lambda on: self._scope_option(graticule=bool(on)))
+        self.sw_scope_flick.toggled.connect(lambda on: (self._scope_option(flick=bool(on)),
+                                                        self.sl_scope_momentum.setEnabled(bool(on))))
+        self.sl_scope_momentum.changed.connect(lambda v: self._scope_option(momentum=int(round(v))))
+        self.sl_scope_glide.changed.connect(lambda v: self._scope_option(glide=int(round(v))))
+        self.sl_scope_bounce.changed.connect(lambda v: self._scope_option(bounce=int(round(v))))
         self.cmb_scope_type.currentIndexChanged.connect(
             lambda *_: self._scope_option(type=self.cmb_scope_type.currentData()))
         self.btn_scope_hide.clicked.connect(lambda *_: (self.pop_scope.close_menu(), self._set_scope_visible(False)))
         self.btn_scope_reset.clicked.connect(self._reset_scope)
         self.btn_app_reset.clicked.connect(self._reset_appearance)
+        self.seg_motion.changed.connect(lambda k: self._set_appearance(motion=k))
+        self.btn_app_keys.clicked.connect(self._show_shortcuts)
 
         c.cropChanged.connect(self._crop_dragged)
         c.cropFinished.connect(self._crop_finished)
         c.pointPicked.connect(self._picked)
-        c.applyRequested.connect(lambda *_: self._set_tool("pan"))
+        c.applyRequested.connect(self._apply_requested)
+        c.maskSelected.connect(self._select_mask)
+        c.maskChanged.connect(self._mask_changed)
+        c.maskCreated.connect(self._mask_created)
+        c.strokePainted.connect(self._stroke_painted)
+        c.maskDeleteRequested.connect(lambda: self._delete_mask())
         c.zoomChanged.connect(self._zoom_changed)
 
         self.seg_res.set_key(self.preview_level, animate=False)
@@ -10609,27 +15121,116 @@ class MainWindow(QWidget):
                            ("V", lambda: self._set_tool("pan")), ("C", lambda: self._set_tool("crop")),
                            ("W", lambda: self._set_tool("pick")), ("R", lambda: self._orient("cw")),
                            ("Shift+R", lambda: self._orient("ccw")), ("F", lambda: self.canvas.fit()),
-                           ("1", lambda: self.canvas.actual_size()), ("+", lambda: self.canvas.zoom_step(+1)),
+                           ("Z", self._zoom_toggle), ("+", lambda: self.canvas.zoom_step(+1)),
                            ("=", lambda: self.canvas.zoom_step(+1)), ("-", lambda: self.canvas.zoom_step(-1)),
                            ("J", lambda: self.btn_clip.toggle()), ("\\", lambda: self.btn_before.toggle()),
                            ("H", lambda: self._set_scope_visible(not self.hud.opts.get("visible", True))),
                            ("Ctrl+Z", self._undo), ("Ctrl+Shift+Z", self._redo), ("Ctrl+Y", self._redo),
-                           ("Tab", lambda: self._tab_key(False)), ("Shift+Tab", lambda: self._tab_key(True))):
+                           ("Tab", lambda: self._tab_key(False)), ("Shift+Tab", lambda: self._tab_key(True)),
+                           ("F6", lambda: self._move_focus(True, region=True)),
+                           ("Shift+F6", lambda: self._move_focus(False, region=True)),
+                           ("F1", self._show_shortcuts), ("?", self._show_shortcuts),
+                           ("Ctrl+,", lambda: self._open_appearance_menu(source="gear")),
+                           *((key + str(n), lambda n=n: self._set_rating(n)) for n in range(6) for key in ("", "Num+")),
+                           ("P", lambda: self._set_flag(1)), ("X", lambda: self._set_flag(-1)),
+                           ("U", lambda: self._set_flag(0)),
+                           ("Ctrl+Shift+C", self._copy_settings), ("Ctrl+Shift+V", self._paste_settings),
+                           ("K", lambda: self._mask_start("brush")), ("M", lambda: self._mask_start("linear")),
+                           ("Shift+M", lambda: self._mask_start("radial")), ("O", lambda: self._overlay_toggled()),
+                           ("[", lambda: self._brush_step(-1)), ("]", lambda: self._brush_step(+1))):
             shortcut = QShortcut(QKeySequence(keys), self)
             shortcut.activated.connect(slot)
+        QApplication.instance().focusChanged.connect(note_focus_change)
 
+    def _zoom_toggle(self):
+        """Z: 100 % (one screen pixel per image pixel), or back to Fit when already there."""
+        if self.btn_100.isChecked():
+            self.canvas.fit()
+        else:
+            self.canvas.actual_size()
+
+    def _show_shortcuts(self, *_):
+        for pop in self._popovers():
+            if pop.is_open():
+                pop.close_menu()
+        ShortcutsDialog(self).exec()
+
+    # ------------------------------------------------------------ keyboard focus
     def _tab_key(self, shift):
-        """Tab hides the library and Shift+Tab the Develop panel; inside an open
-        menu they move the keyboard focus as usual."""
-        if any(p.is_open() for p in self._popovers()):
-            self.focusNextPrevChild(not shift)
+        """With the picture (or nothing) focused, Tab hides the library and
+        Shift+Tab the Develop panel. Once a control has the keyboard focus (F6,
+        or typing in a text box), and inside an open menu, they move the focus."""
+        fw = QApplication.focusWidget()
+        typing = isinstance(fw, (QLineEdit, QAbstractSpinBox))
+        navigating = _KEYBOARD_FOCUS[0] and fw is not None and fw is not self.canvas and fw.window() is self
+        if typing or navigating or any(p.is_open() for p in self._popovers()):
+            self._move_focus(not shift)
         elif shift:
             self._set_dev_open(not self.dev_open)
         else:
             self._set_lib_open(not self.lib_open)
 
+    def _focus_regions(self):
+        """The parts of the window, in reading order. An open menu keeps the focus inside itself."""
+        open_menus = [p for p in self._popovers() if p.isVisible()]
+        if open_menus:
+            return [open_menus[-1]]
+        return [self.topbar, self.empty, self.lib_panel, self.strip, self.hud, self.dev_panel, self.toast]
+
+    def _focus_chain(self, root):
+        """The controls Tab reaches inside root, row by row, left to right."""
+        found = []
+        for w in [root] + root.findChildren(QWidget):
+            if (w.focusPolicy().value & 1 and w.isEnabled() and w.isVisible() and w.window() is self
+                    and not isinstance(w, (QScrollArea, Popover, Canvas))):
+                p = w.mapTo(self, QPoint(0, 0))
+                found.append((p.y() + w.height() / 2.0, p.x(), w.height(), w))
+        found.sort(key=lambda t: t[0])
+        rows = []
+        for cy, x, h, w in found:                # a row: centres closer than half the shorter control
+            if rows and abs(cy - rows[-1][0]) <= max(6.0, min(h, rows[-1][1]) / 2.0):
+                rows[-1][2].append((x, w))
+            else:
+                rows.append([cy, h, [(x, w)]])
+        return [w for _cy, _h, row in rows for _x, w in sorted(row, key=lambda t: t[0])]
+
+    def _move_focus(self, forward=True, region=False):
+        """Tab / Shift+Tab: the next or previous control. F6 / Shift+F6: the first
+        control of the next or previous part of the window."""
+        chains = [c for c in (self._focus_chain(r) for r in self._focus_regions() if r.isVisible()) if c]
+        if not chains:
+            return
+        step = 1 if forward else -1
+        fw = QApplication.focusWidget()
+        at = None
+        for i, chain in enumerate(chains):
+            for j, w in enumerate(chain):
+                if fw is not None and (w is fw or w.isAncestorOf(fw)):
+                    at = (i, j)
+        if region:
+            i = (at[0] if at else (-1 if forward else 0)) + step
+            target = chains[i % len(chains)][0]
+        else:
+            flat = [w for chain in chains for w in chain]
+            k = flat.index(chains[at[0]][at[1]]) + step if at else (0 if forward else -1)
+            target = flat[k % len(flat)]
+        target.setFocus(Qt.FocusReason.TabFocusReason if forward else Qt.FocusReason.BacktabFocusReason)
+        _KEYBOARD_FOCUS[0] = True
+        if self.dev_scroll.isAncestorOf(target):
+            self.dev_scroll.ensureWidgetVisible(target, 0, 24)
+        target.update()
+
+    def keyPressEvent(self, e):
+        fw = QApplication.focusWidget()
+        if (e.key() == Qt.Key.Key_Escape and fw is not None and fw is not self.canvas
+                and not any(p.is_open() for p in self._popovers())):
+            self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)     # back to the picture: Tab hides panels again
+            return
+        super().keyPressEvent(e)
+
     def _popovers(self):
-        return [self.pop_quality, self.pop_proof, self.pop_defaults, self.pop_scope, self.pop_appearance]
+        return [self.pop_quality, self.pop_proof, self.pop_defaults, self.pop_scope, self.pop_appearance,
+                self.pop_presets]
 
     # ------------------------------------------------------------ layout
     def _column(self):
@@ -10657,26 +15258,27 @@ class MainWindow(QWidget):
         W, H = self.width(), self.height()
         self.canvas.setGeometry(0, 0, W, H)
         cap_w = 3 * 46 if self.frameless else 0
-        self._bar_layout.setContentsMargins(6, 6, 6 + cap_w, 0)
-        self.topbar.setGeometry(0, 0, W, 44)
+        self._bar_layout.setContentsMargins(8, 8, 8 + cap_w, 0)
+        self.topbar.setGeometry(0, 0, W, 48)
         for i, b in enumerate((self.btn_min, self.btn_max, self.btn_close)):
             b.setGeometry(W - cap_w + i * 46, 0, 46, 32)
             b.raise_()
         ph = H - self.TOP - self.GAP
-        self.lib_panel.setGeometry(self.GAP, self.TOP, self.LIB_W, ph)
-        self.dev_panel.setGeometry(W - self.GAP - self.DEV_W, self.TOP, self.DEV_W, ph)
+        self.lib_slide.place(QRect(self.GAP, self.TOP, self.LIB_W, ph))
+        self.dev_slide.place(QRect(W - self.GAP - self.DEV_W, self.TOP, self.DEV_W, ph))
         left, right = self._column()
         strip_on = self._strip_on()
         if strip_on:
             self._update_strip()
-            content = self.rail.content_width() + 12 + 26 + 9 + 9 + (self.strip_batch.sizeHint().width() + 9
+            content = self.rail.content_width() + 12 + 26 + 8 + 8 + (self.strip_batch.sizeHint().width() + 8
                                                                      if self.strip_batch.isVisible() else 0)
             sw = int(min(right - left, content + 12))
-            self.strip.setGeometry(int(left + (right - left - sw) / 2), H - self.GAP - self.STRIP_H, sw, self.STRIP_H)
-            if not self.strip.isVisible() and not self.strip_reveal.busy_with(self.strip):
-                self.strip_reveal.play(self.strip, "b", (0.9, 0.8), (0.0, 40.0), fade=False, k=300.0, c=13.0)
+            self.strip_slide.place(QRect(int(left + (right - left - sw) / 2), H - self.GAP - self.STRIP_H, sw,
+                                         self.STRIP_H))
+            if not self.strip.isVisible():
+                self.strip_slide.slide_in(0, self.STRIP_H + self.GAP + 64)
         else:
-            self.strip_reveal.finish()
+            self.strip_slide.stop()
             self.strip.hide()
         bottom = H - self.GAP - (self.STRIP_H + 14 if strip_on else 0)
         free = QRectF(left, self.TOP, max(40, right - left), max(40, bottom - self.TOP))
@@ -10696,15 +15298,33 @@ class MainWindow(QWidget):
             grip.setGeometry(rect)
             grip.setVisible(self.frameless and not maximised)
             grip.raise_()
-        # narrow windows: drop the button labels, then the app name and picture size
-        for b in (self.btn_before, self.btn_clip, self.btn_proof):
-            b.set_label_visible(W >= 1400)
-        self.btn_app.setVisible(W >= 1150)
-        self.lbl_dims.setVisible(W >= 1150 and bool(self.lbl_dims.text()))
+        self._fit_topbar()
         self.btn_lib.setChecked(self.lib_open)
         self.btn_dev.setChecked(self.dev_open)
         self.btn_scope.setChecked(bool(self.hud.opts.get("visible", True)))
         self.canvas.update()
+
+    def _fit_topbar(self):
+        """Narrow windows (or a long file name and export preview line): drop the
+        button labels, then the picture size, then the app name, until the bar fits.
+        Without this the groups squeeze into each other and clip their contents."""
+        W = self.width()
+        cap_w = 3 * 46 if self.frameless else 0
+        has_dims = bool(self.lbl_dims.text())
+        for level in range(4):
+            for b in (self.btn_before, self.btn_clip, self.btn_proof):
+                b.set_label_visible(level < 1)
+            self.lbl_dims.setVisible(has_dims and level < 2)
+            self.btn_app.setVisible(level < 3)
+            self._bar_layout.invalidate()
+            need = sum(g.sizeHint().width() for g in (self.grp_app, self.grp_file, self.grp_zoom, self.grp_tools,
+                                                       self.grp_view, self.grp_panels))
+            # the state line ("Before", "As exported", "Rendering…") comes and goes and shortens itself with …
+            # to fit what is left, so it never decides what else is shown (that would make the bar flicker)
+            need -= self.lbl_flag.sizeHint().width() if self.lbl_flag.text() else 0
+            need += 5 * self._bar_layout.spacing() + 12 + cap_w + 8
+            if need <= W:
+                break
 
     def _place_toast(self):
         if not hasattr(self, "toast"):
@@ -10727,16 +15347,18 @@ class MainWindow(QWidget):
         for g in (self.grp_app, self.grp_file, self.grp_zoom, self.grp_tools, self.grp_view, self.grp_panels):
             if g.isVisible() and self.topbar.isVisible():
                 out.append((QRectF(g.geometry()).translated(QPointF(self.topbar.pos())), "grp", False))
-        for w, kind in ((self.lib_panel, "panel"), (self.dev_panel, "panel"), (self.strip, "strip"),
-                        (self.toast, "toast")):
+        for w, kind in ((self.lib_panel, "panel"), (self.dev_panel, "panel"), (self.strip, "strip")):
             if w.isVisible():
                 out.append((QRectF(w.geometry()), kind, False))
+        if self.toast.isVisible():                   # its shadow fades in with it
+            out.append((QRectF(self.toast.geometry()), "toast", False, self.toast.reveal.live_amount(self.toast)))
         if self.hud.isVisible():
-            out.append((self.hud.glass_geometry(), "hud", self.hud._dragging))
+            out.append((self.hud.glass_geometry(), "hud", self.hud._dragging, self.hud.appear_amount()))
         return out
 
-    def layer_grab(self, rect):
-        """A still picture of the window under rect, without menus (the glass of a menu bends it)."""
+    def layer_grab(self, rect, menu=None):
+        """A still picture of the window under rect for the glass of `menu` to bend: the
+        window without that menu (other open menus, under it, are in it, with their shadows)."""
         dpr = max(1.0, self.devicePixelRatioF())
         img = QImage(max(1, int(math.ceil(rect.width() * dpr))), max(1, int(math.ceil(rect.height() * dpr))),
                      QImage.Format.Format_ARGB32_Premultiplied)
@@ -10745,22 +15367,23 @@ class MainWindow(QWidget):
         p = QPainter(img)
         for w in (self.canvas, self.empty, self.topbar, self.lib_panel, self.dev_panel, self.strip, self.hud,
                   self.btn_min, self.btn_max, self.btn_close):
-            if not w.isVisible():
-                continue
-            g = w.geometry()
-            inter = g.intersected(rect)
-            if inter.isEmpty():
-                continue
-            w.render(p, QPoint(g.x() - rect.x(), g.y() - rect.y()), QRegion(inter.translated(-g.x(), -g.y())),
-                     QWidget.RenderFlag.DrawChildren)
+            if w.isVisible():
+                render_part(p, w, w.geometry(), rect)
+        paint_open_menus(p, self, rect, menu)
         p.end()
         return img
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._layout(animate=False)
-        for pop in self._popovers():
+        for pop in self._popovers() + self.findChildren(ComboMenu):
             pop.close_menu()
+
+    def event(self, ev):
+        if ev.type() == QEvent.Type.WindowActivate and self._taskbar_clear.isActive():
+            self._taskbar_clear.stop()
+            self.taskbar.clear()
+        return super().event(ev)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -10795,14 +15418,13 @@ class MainWindow(QWidget):
         self.lib_open = on
         self.settings.setValue("library_open", "true" if on else "false")
         if on:
-            self.lib_panel.setGeometry(self.GAP, self.TOP, self.LIB_W, self.height() - self.TOP - self.GAP)
-            self.lib_panel.hide()
-            self.panel_reveal.play(self.lib_panel, "l", (0.9, 1.0), (-46.0, 0.0), fade=False, k=200.0, c=17.0)
+            self._layout()
+            self.lib_slide.slide_in(-(self.LIB_W + self.GAP + 64), 0)
         else:
-            if self.panel_reveal.busy_with(self.lib_panel):
-                self.panel_reveal.finish()
+            self.lib_slide.stop()
             self.lib_panel.hide()
-        self._layout()
+            self._layout()
+            self.canvas.refresh_shadows()
 
     def _set_dev_open(self, on):
         on = bool(on)
@@ -10812,15 +15434,16 @@ class MainWindow(QWidget):
         self.dev_open = on
         self.settings.setValue("develop_open", "true" if on else "false")
         if on:
-            self.dev_panel.setGeometry(self.width() - self.GAP - self.DEV_W, self.TOP, self.DEV_W,
-                                       self.height() - self.TOP - self.GAP)
-            self.dev_panel.hide()
-            self.panel_reveal.play(self.dev_panel, "r", (0.9, 1.0), (46.0, 0.0), fade=False, k=200.0, c=17.0)
+            self._layout()
+            self.dev_slide.slide_in(self.DEV_W + self.GAP + 64, 0)
         else:
-            if self.panel_reveal.busy_with(self.dev_panel):
-                self.panel_reveal.finish()
+            self.dev_slide.stop()
             self.dev_panel.hide()
-        self._layout()
+            self._layout()
+            self.canvas.refresh_shadows()
+
+    def _glass_moved(self):
+        self.canvas.refresh_shadows()
 
     def _set_scope_visible(self, on):
         on = bool(on)
@@ -10829,19 +15452,16 @@ class MainWindow(QWidget):
             self.hud.opts["visible"] = on
             self._save_scope()
         on = on and self._shown is not None      # without a picture it waits for the next one
-        if on == (self.hud.isVisible() or self.hud_reveal.busy_with(self.hud)):
+        if on == self.hud.isVisible():
             return
         if on:
-            self.hud.set_image(self._shown)
+            self.hud.set_image(self._shown, self._shown_scope)
             self.hud.move_to_corner(animate=False)
-            self.hud.hide()
-            o = self.hud.opts["corner"]
-            self.hud_reveal.play(self.hud, o, (0.72, 0.72), k=300.0, c=11.0)
+            self.hud.appear()
         else:
             self.pop_scope.close_menu()
-            self.hud_reveal.finish()
             self.hud.hide()
-        self.canvas.update()
+            self.canvas.refresh_shadows()
 
     def _update_strip(self):
         entries = []
@@ -10852,7 +15472,8 @@ class MainWindow(QWidget):
             path = item.data(Qt.ItemDataRole.UserRole)
             icon = item.icon()
             pix = icon.pixmap(QSize(160, 120)) if not icon.isNull() else None
-            entries.append((path, pix, item.checkState() == Qt.CheckState.Checked, path == self.current))
+            entries.append((path, pix, item.checkState() == Qt.CheckState.Checked, path == self.current)
+                           + self._marks(path))
         self.rail.set_entries(entries)
         k = len(self._checked_paths())
         self.strip_batch.setVisible(k > 0)
@@ -10895,19 +15516,28 @@ class MainWindow(QWidget):
         g = self.btn_defaults.mapTo(self, QPoint(self.btn_defaults.width() + 6, self.btn_defaults.height() + 13))
         self.pop_defaults.open_at(g, "tr")
 
-    def _open_appearance_menu(self, *_):
+    def _open_appearance_menu(self, *_, source=None):
         if self.pop_appearance.is_open():
             self.pop_appearance.close_menu()
             return
+        if source is not None:
+            self._appearance_from = source
+        from_gear = getattr(self, "_appearance_from", "gear") == "gear" or not self.btn_app.isVisible()
         for key, s in self.app_sliders.items():
             s.set_value(APPEARANCE[key])
         for key, s in self.app_switches.items():
             s.switch.blockSignals(True)
             s.setChecked(bool(APPEARANCE[key]))
             s.switch.blockSignals(False)
+        self.seg_motion.set_key(motion_style(), animate=False)
         for b in self.accent_buttons:
             b.update()
-        self.pop_appearance.open_at(self._anchor_below(self.btn_app), "tl")
+        if from_gear:
+            self.btn_settings.setChecked(True)
+            self.pop_appearance.open_at(self._anchor_below(self.btn_settings, right=True), "tr")
+        else:
+            self.btn_settings.setChecked(False)
+            self.pop_appearance.open_at(self._anchor_below(self.btn_app), "tl")
 
     def _open_scope_menu(self):
         if self.pop_scope.is_open():
@@ -10923,6 +15553,11 @@ class MainWindow(QWidget):
             self.seg_scope_bins.set_key(int(o["bins"]), animate=False)
             self.sw_scope_clip.setChecked(o["clip"])
             self.sw_scope_grat.setChecked(o["graticule"])
+            self.sw_scope_flick.setChecked(bool(o["flick"]))
+            self.sl_scope_momentum.set_value(o["momentum"])
+            self.sl_scope_momentum.setEnabled(bool(o["flick"]))
+            self.sl_scope_glide.set_value(o["glide"])
+            self.sl_scope_bounce.set_value(o["bounce"])
             self.cmb_scope_type.setCurrentIndex(max(0, self.cmb_scope_type.findData(o["type"])))
         finally:
             self._loading = False
@@ -10970,15 +15605,28 @@ class MainWindow(QWidget):
             return
         old_accent = APPEARANCE["accent"]
         old_frame = APPEARANCE["native_frame"]
+        old_corners = APPEARANCE["corners"]
+        old_ratings = (APPEARANCE["ratings"], APPEARANCE["rate_clicks"])
         APPEARANCE.update(kw)
+        apply_corners()
         APPEARANCE_VERSION[0] += 1
+        _CALM[0] = motion_style() != "lively"
         self._save_appearance()
         if APPEARANCE["accent"] != old_accent:
             QApplication.instance().setStyleSheet(build_stylesheet())
             QApplication.instance().setPalette(dark_palette())
+        elif APPEARANCE["corners"] != old_corners:      # the text fields' corners: once the slider rests
+            if getattr(self, "_qss_timer", None) is None:
+                self._qss_timer = QTimer(self)
+                self._qss_timer.setSingleShot(True)
+                self._qss_timer.setInterval(200)
+                self._qss_timer.timeout.connect(lambda: QApplication.instance().setStyleSheet(build_stylesheet()))
+            self._qss_timer.start()
         if APPEARANCE["native_frame"] != old_frame:
             QTimer.singleShot(0, self._apply_frame)
-        self.canvas._ambient_cache = None
+        if (APPEARANCE["ratings"], APPEARANCE["rate_clicks"]) != old_ratings:
+            self._ratings_switched()
+        self.canvas._base = None
         self.canvas._invalidate()
         self._layout(animate=True)
         for b in self.accent_buttons:
@@ -11001,9 +15649,9 @@ class MainWindow(QWidget):
         self._layout(animate=False)
 
     def _reset_appearance(self, *_):
-        native = APPEARANCE["native_frame"]
         values = dict(APPEARANCE_DEFAULTS)
-        values["native_frame"] = native
+        for key in ("native_frame", "ratings", "rate_clicks"):     # behaviour, not looks: kept
+            values[key] = APPEARANCE[key]
         self._set_appearance(**values)
         self._open_appearance_menu()
         self._open_appearance_menu()
@@ -11022,18 +15670,67 @@ class MainWindow(QWidget):
             self.settings.setValue("last_dir", folder)
             self.add_paths([folder])
 
-    def add_paths(self, paths):
-        """Add files and/or folders to the library. Returns how many new images were added."""
-        files = find_raw_files(paths, recursive=self.sw_subfolders.isChecked())
-        new = [p for p in files if p not in self.entries]
+    @staticmethod
+    def _norm(path):
+        return os.path.normpath(os.path.abspath(path))
+
+    def add_paths(self, paths, remember=True, quiet=False, recursive=None, select=True):
+        """Add files and/or folders to the library. Returns how many new images were added.
+        remember: keep these folders / files for the next launch. quiet: no message when
+        nothing is found (used when the remembered library is restored)."""
+        if recursive is None:
+            recursive = self.sw_subfolders.isChecked()
+        paths = [self._norm(p) for p in paths if p]
+        try:
+            files = [self._norm(p) for p in find_raw_files(paths, recursive=recursive)]
+        except OSError as exc:                   # a folder that cannot be read
+            if not quiet:
+                self._message(f"Could not read that folder: {exc.strerror or exc}")
+            return 0
+        keys = {os.path.normcase(f) for f in files}
+        if remember:
+            changed = False
+            for p in paths:                      # remember only what gave us raws
+                pk = os.path.normcase(p)
+                under = pk in keys or (os.path.isdir(p) and any(k.startswith(pk.rstrip(os.sep) + os.sep)
+                                                                for k in keys))
+                if under and self._sources.get(p) != recursive:
+                    self._sources[p] = bool(recursive)
+                    changed = True
+            if self._excluded & keys:            # added again on purpose: no longer left out
+                self._excluded -= keys
+                changed = True
+            if changed:
+                self._save_library()
+        else:
+            files = [f for f in files if os.path.normcase(f) not in self._excluded]
+        have = {os.path.normcase(p) for p in self.entries}
+        new = []
+        for f in files:
+            k = os.path.normcase(f)
+            if k not in have:
+                have.add(k)
+                new.append(f)
         if not files:
-            self._message("No .SRF files were found there." +
-                          ("" if self.sw_subfolders.isChecked() else " Turn on 'Include subfolders' to look deeper."))
+            if not quiet:
+                self._message("No .SRF files were found there." +
+                              ("" if recursive else " Turn on 'Include subfolders' to look deeper."))
             return 0
         first = None
         for p in new:
-            self.entries[p] = Entry(p, self._new_edit())
-            item = QListWidgetItem(os.path.basename(p))
+            entry = self.entries[p] = Entry(p, self._new_edit())
+            rec = self.edit_store.find(p)
+            if rec is not None:                      # edited, rated or flagged in an earlier session
+                edit, off, entry.rating, entry.flag = EditStore.unpack(rec)
+                if edit is not None:
+                    entry.edit, entry.off = edit, off
+                    entry.edited = True
+                entry.marked = bool(entry.rating or entry.flag)
+            try:
+                entry.mtime = os.path.getmtime(p)
+            except OSError:
+                pass
+            item = LibraryItem(os.path.basename(p))
             item.setData(Qt.ItemDataRole.UserRole, p)
             item.setToolTip(p)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -11044,19 +15741,226 @@ class MainWindow(QWidget):
                 first = item
         for p in new:
             self._queue_thumb(p)
+        self._apply_sort()
         self._apply_filter()
         self._update_counts()
-        if first is not None and self.current is None:
+        if select and first is not None and self.current is None:
             self.list.setCurrentItem(first)
         self._layout()
         return len(new)
 
+    # ----- the library is remembered between launches
+    def _load_library(self):
+        try:
+            data = json.loads(self.settings.value("library_v21", "") or "{}")
+        except Exception:
+            data = {}
+        sources = {}
+        for item in data.get("sources", []) if isinstance(data, dict) else []:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str):
+                sources[item[0]] = bool(item[1])
+        excluded = {str(x) for x in data.get("excluded", [])} if isinstance(data, dict) else set()
+        last = data.get("current") if isinstance(data, dict) else None
+        return sources, excluded, last if isinstance(last, str) else None
+
+    def _save_library(self):
+        data = {"sources": [[p, r] for p, r in self._sources.items()],
+                "excluded": sorted(self._excluded), "current": self.current}
+        self.settings.setValue("library_v21", json.dumps(data))
+
+    def restore_library(self):
+        """Bring back the folders and files of the last session. Folders are read again,
+        so raws added to them since show up; images removed by hand stay out."""
+        sources, _excluded, last = self._load_library()
+        for rec in (False, True):
+            group = [p for p, r in sources.items() if r == rec and os.path.exists(p)]
+            if group:
+                self.add_paths(group, remember=False, quiet=True, recursive=rec, select=False)
+        if not self.entries or self.current is not None:
+            return
+        target = None
+        if last:
+            target = self.items.get(self._norm(last))
+        if target is None and self.list.count():
+            target = self.list.item(0)
+        if target is not None:
+            self.list.setCurrentItem(target)
+
+    def _prune_sources(self):
+        """Forget remembered folders and files that no longer hold any image in the library."""
+        def covers(src_key, key):
+            return key == src_key or key.startswith(src_key.rstrip(os.sep) + os.sep)
+        keys = [os.path.normcase(p) for p in self.entries]
+        for src in list(self._sources):
+            if not any(covers(os.path.normcase(src), k) for k in keys):
+                del self._sources[src]
+        left = [os.path.normcase(src) for src in self._sources]       # exclusions only matter under these
+        self._excluded = {x for x in self._excluded if any(covers(sk, x) for sk in left)}
+
     def _apply_filter(self, *_):
         needle = self.edit_filter.text().strip().lower()
+        test = {k: t for k, _l, t in LIBRARY_SHOW}[self.lib_show]
         for path, item in self.items.items():
-            item.setHidden(bool(needle) and needle not in os.path.basename(path).lower())
-        if self._strip_on():
-            self._layout()
+            e = self.entries[path]
+            hide = (bool(needle) and needle not in os.path.basename(path).lower()) or \
+                not test(e.rating, e.flag, e.edited)
+            if item.isHidden() != hide:
+                item.setHidden(hide)
+        self._update_counts()                # also flips Tick all / Untick all for what is shown
+
+    def _library_view_changed(self, *_):
+        """The Show / Sort choices under the name filter: apply and remember them."""
+        self.lib_show = self.cmb_show.currentData() or "all"
+        self.lib_sort = self.cmb_sort.currentData() or "name"
+        self.lib_reverse = self.btn_sort_dir.isChecked()
+        self.settings.setValue("library_view_v21", json.dumps(
+            {"show": self.lib_show, "sort": self.lib_sort, "reverse": self.lib_reverse}))
+        self._apply_sort()
+        self._apply_filter()
+
+    def _sort_key(self, path):
+        """The library order: the chosen key, then the file name (then the folder)."""
+        e = self.entries[path]
+        name = (os.path.basename(path).lower(), os.path.dirname(path).lower())
+        if self.lib_sort == "date":
+            when = e.taken.timestamp() if e.taken is not None else e.mtime
+            return (when,) + name
+        if self.lib_sort == "rating":
+            return (-e.rating,) + name                 # the best first
+        if self.lib_sort == "flag":
+            return (-e.flag,) + name                   # picks, then unflagged, then rejects
+        if self.lib_sort == "edited":
+            return (not e.edited,) + name
+        return name
+
+    def _apply_sort(self, *_):
+        """Put the library (and so the filmstrip) in the chosen order. The current row and
+        the selection stay as they are."""
+        self._sort_timer.stop()
+        paths = sorted(self.items, key=self._sort_key, reverse=self.lib_reverse)
+        for i, path in enumerate(paths):
+            self.items[path].setData(ROLE_ORDER, i)
+        self.list.blockSignals(True)
+        self.list.sortItems(Qt.SortOrder.AscendingOrder)
+        self.list.blockSignals(False)
+        cur = self.list.currentItem()
+        if cur is not None:
+            self.list.scrollToItem(cur)
+        if self.strip.isVisible():
+            self._update_strip()
+
+    def _update_empty_lib(self):
+        """The library's empty states: nothing added yet, or nothing matches the filters."""
+        n = len(self.entries)
+        shown = sum(1 for item in self.items.values() if not item.isHidden())
+        needle = self.edit_filter.text().strip()
+        if n == 0:
+            text = "No images yet."
+        elif shown:
+            text = ""
+        elif self.lib_show == "all":
+            text = f"No file names contain \u201c{needle}\u201d."
+        else:
+            label = {k: l for k, l, _t in LIBRARY_SHOW}[self.lib_show]
+            text = f"Nothing to show for \u201c{label}\u201d" + (f" and \u201c{needle}\u201d." if needle else ".")
+        self.lbl_empty_lib.setText(text)
+        self.lbl_empty_lib.setVisible(bool(text))
+        self.list.setVisible(bool(n and shown))
+
+    # ----- ratings and flags (v21.0.10)
+    def _marks(self, path):
+        e = self.entries.get(path)
+        if e is None:
+            return 0, 0, False
+        return (e.rating, e.flag, e.edited) if ratings_on() else (0, 0, e.edited)
+
+    def _mark_targets(self):
+        """What a rating, flag, paste or preset applies to: every highlighted image while
+        the library is open and more than one is highlighted, otherwise the open image."""
+        if self.lib_open:
+            chosen = [item.data(Qt.ItemDataRole.UserRole) for item in self.list.selectedItems()
+                      if not item.isHidden()]
+            if len(chosen) > 1:
+                return chosen
+        return [self.current] if self.current in self.entries else []
+
+    def _set_rating(self, stars, paths=None):
+        self._set_marks(paths, rating=int(min(max(stars, 0), 5)))
+
+    def _set_flag(self, flag, paths=None):
+        self._set_marks(paths, flag=int(flag))
+
+    def _set_marks(self, paths, rating=None, flag=None):
+        if not ratings_on():                     # switched off in Appearance: the keys do nothing
+            return
+        paths = self._mark_targets() if paths is None else [p for p in paths if p in self.entries]
+        if not paths:
+            return
+        for p in paths:
+            e = self.entries[p]
+            if rating is not None:
+                e.rating = rating
+            if flag is not None:
+                e.flag = flag
+            e.marked = True
+        self._edits_timer.start()
+        self._marks_changed()
+
+    def _marks_changed(self):
+        """A rating, flag or edited mark changed: redraw it, and follow it in the
+        Show filter and the sort order."""
+        if self.lib_sort in ("rating", "flag", "edited"):
+            self._apply_sort()
+        if self.lib_show != "all":
+            self._apply_filter()
+        self.list.viewport().update()
+        if self.strip.isVisible():
+            self._update_strip()
+        self._update_marks_view()
+
+    def _set_edited(self, entry):
+        if not entry.edited:
+            entry.edited = True
+            self._marks_changed()
+        self._edits_timer.start()
+
+    def _update_marks_view(self):
+        e = self.entries.get(self.current) if ratings_on() else None
+        self.mark_view.set_marks(e.rating if e else 0, e.flag if e else 0)
+        self._fit_topbar()
+
+    _RATING_SHOWS = {"picks", "unrejected", "unflagged", "rejected", "r1", "r2", "r3", "r4", "r5", "unrated"}
+
+    def _fill_library_choices(self):
+        """The Show and Sort lists, without the rating and flag entries while ratings are off.
+        The remembered choice comes back when they are turned on again."""
+        try:
+            saved = json.loads(self.settings.value("library_view_v21", "") or "{}")
+        except Exception:
+            saved = {}
+        on = ratings_on()
+        shows = [(k, label) for k, label, _t in LIBRARY_SHOW if on or k not in self._RATING_SHOWS]
+        sorts = [(k, label) for k, label in LIBRARY_SORT if on or k not in ("rating", "flag")]
+        want_show = saved.get("show", self.lib_show) if isinstance(saved, dict) else self.lib_show
+        want_sort = saved.get("sort", self.lib_sort) if isinstance(saved, dict) else self.lib_sort
+        for cmb, items, want, fallback in ((self.cmb_show, shows, want_show, "all"),
+                                           (self.cmb_sort, sorts, want_sort, "name")):
+            cmb.blockSignals(True)
+            cmb.clear()
+            for k, label in items:
+                cmb.addItem(label, k)
+            i = cmb.findData(want)
+            cmb.setCurrentIndex(i if i >= 0 else cmb.findData(fallback))
+            cmb.blockSignals(False)
+        self.lib_show = self.cmb_show.currentData() or "all"
+        self.lib_sort = self.cmb_sort.currentData() or "name"
+        self._apply_sort()
+        self._apply_filter()
+
+    def _ratings_switched(self):
+        self.app_switches["rate_clicks"].setEnabled(ratings_on())
+        self._fill_library_choices()
+        self._marks_changed()
 
     def _checked_paths(self):
         out = []
@@ -11088,9 +15992,12 @@ class MainWindow(QWidget):
         for p in paths:
             item = self.items.pop(p, None)
             self.entries.pop(p, None)
+            self._excluded.add(os.path.normcase(p))
             if item is not None:
                 self.list.takeItem(self.list.row(item))
         self.list.blockSignals(False)
+        self._prune_sources()
+        self._save_library()
         self._update_counts()
         if closing_current and self.list.count():
             row = max(0, self.list.currentRow())
@@ -11098,13 +16005,24 @@ class MainWindow(QWidget):
             self.list.setCurrentRow(min(row, self.list.count() - 1))
         self._layout()
 
+    def _all_shown_ticked(self):
+        shown = [item for item in self.items.values() if not item.isHidden()]
+        return bool(shown) and all(item.checkState() == Qt.CheckState.Checked for item in shown)
+
     def _update_counts(self, *_):
         n, k = len(self.entries), len(self._checked_paths())
-        self.lbl_count.setText(f"{n} image{'s' if n != 1 else ''}" if n else "")
+        shown = sum(1 for item in self.items.values() if not item.isHidden())
+        self.lbl_count.setText("" if not n else f"{n} image{'s' if n != 1 else ''}" if shown == n else
+                               f"{shown} of {n} shown")
         self.lbl_ticked.setText(f"{k} ticked")
+        all_on = self._all_shown_ticked()
+        self.btn_check_all.setText("Untick all" if all_on else "Tick all")
+        self.btn_check_all.setToolTip("Untick every image shown" if all_on else
+                                      "Tick every image in the list (or every image the filter shows)")
+        self.btn_check_all.setEnabled(any(not item.isHidden() for item in self.items.values()))
+        self.btn_remove.setEnabled(n > 0)
         self.batch_row.setVisible(k > 0)
-        self.lbl_empty_lib.setVisible(n == 0)
-        self.list.setVisible(n > 0)
+        self._update_empty_lib()
         self.btn_export_checked.setEnabled(k > 0 and self._export_thread is None)
         self.btn_strip_export.setEnabled(k > 0 and self._export_thread is None)
         self.btn_sync.setEnabled(self.sensor is not None and k > 0)
@@ -11118,11 +16036,19 @@ class MainWindow(QWidget):
         entry = self.entries.get(path)
         if entry is not None:
             self.thumb_worker.submit(make_thumbnail, path, self._effective(entry, resolve=False, before=False),
-                                     not entry.edited)
+                                     not entry.edited, 160, entry.taken is None)
 
     def _thumb_done(self, result):
+        entry = self.entries.get(result["path"])
+        if entry is not None and result.get("taken") is not None and entry.taken is None:
+            entry.taken = result["taken"]
+            if self.lib_sort == "date":
+                self._sort_timer.start()
         item = self.items.get(result["path"])
-        if item is not None and result["thumb"] is not None and result["path"] != self.current:
+        # the open image normally takes its thumbnail from what is on screen, but that is not used while
+        # Before, the export preview or the crop tool is showing, so a new image would stay blank
+        if item is not None and result["thumb"] is not None and (result["path"] != self.current
+                                                                 or item.icon().isNull()):
             item.setIcon(QIcon(array_to_pixmap(result["thumb"])))
             if self.strip.isVisible():
                 self._update_strip()
@@ -11167,6 +16093,7 @@ class MainWindow(QWidget):
             lbl.setText("")
         self.lbl_info.setText("No image loaded")
         self._update_enabled()
+        self.mark_view.set_marks(0, 0)
         self._update_status()
         gc.collect()
 
@@ -11177,7 +16104,7 @@ class MainWindow(QWidget):
             meta = read_metadata(path)
         except Exception as exc:
             QApplication.restoreOverrideCursor()
-            QMessageBox.critical(self, "Could not open the file", f"{os.path.basename(path)}\n\n{exc}")
+            show_message(self, "Could not open the file", f"{os.path.basename(path)}\n\n{open_error_text(path, exc)}")
             previous = self.items.get(self.current)
             self.list.blockSignals(True)
             if previous is None:
@@ -11206,8 +16133,10 @@ class MainWindow(QWidget):
             self.canvas.request_fit()
             self._request()
             self._update_current_thumb()
+            self._update_marks_view()
             if self.strip.isVisible():
                 self._update_strip()
+            self._save_library()
         finally:
             QApplication.restoreOverrideCursor()
             gc.collect()
@@ -11216,10 +16145,12 @@ class MainWindow(QWidget):
         on = self.sensor is not None
         for wdg in (self.btn_reset, self.cmb_wb, self.btn_auto_wb, self.btn_pick_wb, self.sl_temp, self.sl_tint,
                     self.sl_exp, self.sl_black, self.sw_rolloff, self.sw_highlights, self.sw_ir, self.cmb_black,
+                    *self._basic_sliders().values(), self.seg_curve, self.curve_editor, self.btn_curve_reset,
                     self.seg_colour, self.cmb_demosaic, self.sw_hot, self.cmb_aspect,
                     self.btn_auto_ca, self.sl_ca_red, self.sl_ca_blue, self.sl_defringe, self.sl_chroma_nr,
                     self.sl_straighten, self.btn_crop_tool, self.btn_reset_crop, self.btn_export,
-                    self.btn_pan, self.btn_crop, self.btn_pick, self.btn_cw, self.btn_ccw, self.btn_fliph,
+                    self.btn_pan, self.btn_crop, self.btn_pick, self.btn_mask, self.btn_mask_brush,
+                    self.btn_mask_linear, self.btn_mask_radial, self.btn_cw, self.btn_ccw, self.btn_fliph,
                     self.btn_flipv, self.btn_zoom_in, self.btn_zoom_out, self.btn_fit, self.btn_100, self.btn_clip,
                     self.btn_before, self.sl_zoom):
             wdg.setEnabled(on)
@@ -11230,12 +16161,14 @@ class MainWindow(QWidget):
         self.btn_sync.setEnabled(on and bool(self._checked_paths()))
         self._update_render_controls()
         self._update_history_buttons()
+        self._update_curve_label()
 
     def _update_render_controls(self):
         """Controls that only mean something for one of the two renderings."""
         on = self.sensor is not None
         sony = on and self.edit.render == "sony"
         self.sw_rolloff.setEnabled(on and not sony)       # Sony's curve has its own highlight shoulder
+        self.sw_rolloff.show_off_note(sony)
         if not on:
             self.lbl_render.setText("")
         elif self.edit.ir and sony:
@@ -11263,6 +16196,9 @@ class MainWindow(QWidget):
             self.sl_tint.set_value(e.tint)
             self.sl_exp.set_value(e.exposure)
             self.sl_black.set_value(e.black_point)
+            for f, sl in self._basic_sliders().items():
+                sl.set_value(getattr(e, f))
+            self.curve_editor.set_curves(e.tone_curve)
             self.sw_rolloff.setChecked(e.rolloff)
             self.sw_highlights.setChecked(e.highlights)
             self.sw_ir.setChecked(e.ir)
@@ -11285,6 +16221,8 @@ class MainWindow(QWidget):
         self._update_render_controls()
         self._update_hot_info()
         self._update_black_info()
+        self._load_mask_controls()
+        self._update_curve_label()
         self._update_cards()
 
     def _update_info(self):
@@ -11337,12 +16275,21 @@ class MainWindow(QWidget):
             d = self._new_edit()
             for f in DEFAULT_FIELDS:
                 setattr(e, f, getattr(d, f))
+            e.masks = ()
+        if "masks" in off:
+            e.masks = ()
         if "colour" in off:
             e.render = "default"
+            e.contrast = e.saturation = 0
+        if "curve" in off:
+            e.tone_curve = ()
         if "wb" in off:
             e.wb_preset, e.temp, e.tint = "asshot", None, None
         if "light" in off:
             e.exposure, e.black_point, e.rolloff, e.highlights, e.ir = 0.0, 0, False, False, False
+            e.tone_highlights = e.tone_shadows = e.whites = e.blacks = 0
+        if "presence" in off:
+            e.texture = e.clarity = e.dehaze = 0
         if "crop" in off:
             e.rot_k, e.flip, e.straighten, e.crop = None, False, 0.0, (0.0, 0.0, 1.0, 1.0)
         if "lens" in off:
@@ -11368,7 +16315,7 @@ class MainWindow(QWidget):
                 return True
             return d.wb_preset == "custom" and (e.temp, e.tint) != (d.temp, d.tint)
         if key == "colour" and e.render != "sony" and d.render != "sony":
-            return False
+            return (e.contrast, e.saturation) != (d.contrast, d.saturation)
         return any(getattr(e, f) != getattr(d, f) for f in SECTION_FIELDS.get(key, ()))
 
     def _update_cards(self):
@@ -11380,35 +16327,39 @@ class MainWindow(QWidget):
             for card in self.cards.values():
                 card.set_summary("")
             return
-        fw, fh = self._frame_size()
         cw, ch = self._crop_size
-        aspect = self.cmb_aspect.currentText().split("  (")[0].replace(" : ", ":")
-        summaries = {
-            "colour": dict(COLOUR_MODES and [(k, l) for l, k in COLOUR_MODES]).get(
-                "adobe" if e.render != "sony" else e.sony_curve, ""),
-            "wb": f"{self.cmb_wb.currentText()} · {e.temp:.0f} K" if e.temp else self.cmb_wb.currentText(),
-            "light": f"{e.exposure:+.1f} EV" + (" · IR" if e.ir else ""),
-            "crop": f"{aspect} · {e.straighten:.1f}° · {cw} × {ch}",
-            "lens": ("Off" if not (abs(e.ca_red) >= 0.05 or abs(e.ca_blue) >= 0.05 or e.defringe) else
-                     " · ".join(x for x in (
-                         f"CA {e.ca_red:+.1f} / {e.ca_blue:+.1f}" if abs(e.ca_red) >= 0.05 or abs(e.ca_blue) >= 0.05
-                         else "", f"Defringe {e.defringe}" if e.defringe else "") if x)),
-            "noise": f"Colour {e.chroma_nr}" if e.chroma_nr else "Off",
-            "sensor": (self.cmb_demosaic.currentText().split(" (")[0].strip() + " · " +
-                       self.cmb_black.currentText().split(" (")[0].strip().split(":")[0] + " black"),
+        ca = abs(e.ca_red) >= 0.05 or abs(e.ca_blue) >= 0.05
+        lens = ", ".join(x for x in ("CA" if ca else "", f"defringe {e.defringe}" if e.defringe else "") if x)
+        black = {"border": "border black", "fixed": "fixed black", "libraw": "LibRaw black"}.get(e.black_mode)
+        straighten = f", {e.straighten:+.1f}°" if abs(e.straighten) >= 0.05 else ""
+        summaries = {                            # short enough to fit beside the title, joined with commas
+            "colour": self._colour_summary(e),
+            "curve": self._curve_summary(e),
+            "wb": f"{self.cmb_wb.currentText()}, {e.temp:.0f} K" if e.temp else self.cmb_wb.currentText(),
+            "light": f"{e.exposure:+.1f} EV" + (", tone" if any(getattr(e, f) for f in
+                                                                 ("tone_highlights", "tone_shadows", "whites",
+                                                                  "blacks")) else "")
+                     + (", IR" if e.ir else ""),
+            "presence": self._presence_summary(e),
+            "crop": f"{cw} × {ch}{straighten}",
+            "lens": (lens[:1].upper() + lens[1:]) if lens else "None",
+            "noise": f"Colour {e.chroma_nr}" if e.chroma_nr else "None",
+            "masks": (f"{len(e.masks)} mask" + ("s" if len(e.masks) != 1 else "")) if e.masks else "None",
+            "sensor": self.cmb_demosaic.currentText().split(" (")[0].strip() + (f", {black}" if black else ""),
             "info": os.path.basename(self.current or ""),
         }
         entry = self.entries.get(self.current)
         for key, card in self.cards.items():
             text = summaries.get(key, "")
             if entry is not None and key in entry.off:
-                text = "Off"
+                text = "Off"                     # 'Off' only ever means the section's switch is off
             card.set_summary(text)
-        del fw, fh
 
     def _card_folded(self, key, on):
         self.cards_open[key] = bool(on)
         self.settings.setValue("cards_open_v21", json.dumps(self.cards_open))
+        if key == "curve" and on and self._shown_scope is None and self.sensor is not None:
+            self._request()                      # the curve's histogram
 
     def _section_switched(self, key, on):
         entry = self.entries.get(self.current)
@@ -11446,16 +16397,19 @@ class MainWindow(QWidget):
         colour = "Adobe-style colour" if d["render"] != "sony" else (
             "Sony Real" if d["sony_curve"] == "real" else "Sony Standard")
         wb = dict((key, label) for label, key, _ in WB_PRESETS).get(d["wb_preset"], d["wb_preset"])
+        wb = wb.lower()                                   # the names sit inside a sentence
         dem = dict((key, text.split("(")[0].strip()) for text, key in DEMOSAIC_MODES).get(d["demosaic"], d["demosaic"])
-        black = dict((key, text.split("(")[0].strip()) for text, key in BLACK_MODES).get(d["black_mode"], d["black_mode"])
+        dem = dem if dem.isupper() else dem.lower()
+        black = {"camera": "camera", "border": "measured border", "fixed": "fixed",
+                 "libraw": "LibRaw"}.get(d["black_mode"], d["black_mode"])
         base = Edit()
         core = {"render", "sony_curve", "wb_preset", "demosaic", "black_mode", "rolloff", "temp", "tint"}
         more = [k for k, v in self.user_defaults.items() if k not in core and v != getattr(base, k)]
         if self.user_defaults.get("rolloff", False):
             more.append("rolloff")
-        tail = f"{len(more)} more of your own" if more else "everything else off or neutral"
-        return (f"Now: {colour} · {wb} white balance · {dem} demosaic · {black} black level "
-                f"· {tail}")
+        tail = (f", plus {len(more)} more setting{'s' if len(more) != 1 else ''} of your own." if more else
+                ". Everything else is off or neutral.")
+        return f"Now: {colour}, {wb} white balance, {dem} demosaic and {black} black level{tail}"
 
     def _save_defaults(self, *_):
         if self.sensor is None:
@@ -11484,7 +16438,7 @@ class MainWindow(QWidget):
             return
         entry = self.entries.get(self.current)
         if entry is not None:
-            entry.edited = True
+            self._set_edited(entry)
         if self.before_on:
             self.btn_before.blockSignals(True)
             self.btn_before.setChecked(False)
@@ -11543,7 +16497,7 @@ class MainWindow(QWidget):
         geometry = (self.edit.rot_k, self.edit.flip, self.edit.straighten, tuple(self.edit.crop))
         entry.edit = self.edit = snap[0].copy()
         entry.off = set(snap[1])
-        entry.edited = True
+        self._set_edited(entry)
         if self.canvas.tool == "crop":
             self._set_tool("pan", refresh=False)
         self._load_controls()
@@ -11567,11 +16521,12 @@ class MainWindow(QWidget):
         return oriented_size(w, h, rot)
 
     def _view_options(self):
-        return {"cropping": self.canvas.tool == "crop", "clip": self.btn_clip.isChecked()}
+        return {"cropping": self.canvas.tool == "crop", "clip": self.btn_clip.isChecked(),
+                "mask": self._overlay_mask()}
 
     def _proof_options(self):
         """The export settings when the picture should be shown as the export file, else None."""
-        if not self.btn_proof.isChecked() or self.export_opts.fmt == "dng" or self.canvas.tool == "crop" \
+        if not self.btn_proof.isChecked() or self.export_opts.fmt == "dng" or self.canvas.tool in ("crop", "mask") \
                 or self.before_on:
             return None
         return self.export_opts.copy()
@@ -11582,22 +16537,59 @@ class MainWindow(QWidget):
         return e.hot_pixels or abs(e.ca_red) >= 1e-3 or abs(e.ca_blue) >= 1e-3
 
     def _request(self, *_):
-        """Something that changes the picture happened. Show a 25% draft straight
-        away (a few hundredths of a second, done here) and ask the preview thread
-        for the real thing; the window never waits for it."""
+        """Something that changes the picture happened. Ask the draft thread for a 25%
+        draft (a few hundredths of a second) and, a moment after the last change, the
+        preview thread for the real thing. The window never waits for either, so a
+        slider keeps up with the mouse however long a picture takes."""
         if self.sensor is None:
             return
         self._eff = self._effective()
+        self._sync_canvas_masks()
+        self._sync_compare()
         proof = self._proof_options()
         final = self.preview_level == "quarter" and proof is None and not self._needs_full_frame()
-        if final or self.draft_on or self._shown is None:
-            base = develop_preview(self._quarter_dn(), self.sensor, self._eff, parallel=False)
-            draft = compose_view(base, self._eff, self._frame_size(), **self._view_options())
-            if proof is not None:            # keep the zoom in export pixels while the draft shows
-                _level, ow, oh = proof_level(self._eff, self._frame_size(), proof)
-                draft["frame"] = (ow, oh)
-            self._display(draft, "quarter")
         self._request_proof(final)
+        if final or self.draft_on or self._shown is None:
+            frame = self._frame_size()
+            proof_frame = proof_level(self._eff, frame, proof)[1:] if proof is not None else None
+            job = {"gen": self._gen, "token": self._token, "sensor": self.sensor, "dn": self._quarter,
+                   "edit": self._eff.copy(), "frame": frame, "options": self._view_options(),
+                   "proof_frame": proof_frame, "final": final, "scope": self._scope_kind()}
+            if self._shown is not None and self._shown_cropping != job["options"]["cropping"]:
+                self._show_draft(render_draft(job))    # the crop tool came or went: change in step with it
+            elif self._draft_busy:
+                self._draft_next = job
+            else:
+                self._draft_busy = True
+                self.draft_worker.submit(render_draft, job)
+
+    def _draft_done(self, r):
+        self._show_draft(r)
+        QTimer.singleShot(0, self._draft_free)   # the next draft starts once this one is drawn, so the
+                                                 # two never share the processor (or Python's lock)
+
+    def _draft_failed(self, text):
+        self._draft_free()
+        self._preview_failed(text)
+
+    def _draft_free(self):
+        self._draft_busy = False
+        job, self._draft_next = self._draft_next, None
+        if job is not None and job["token"] == self._token and self.sensor is not None:
+            self._draft_busy = True
+            self.draft_worker.submit(render_draft, job)
+
+    def _show_draft(self, r):
+        if r["token"] != self._token or self.sensor is None:
+            return                           # another image is open now
+        if self._quarter is None:
+            self._quarter = r["quarter"]
+        if r["gen"] <= self._shown_gen or r["cropping"] != (self.canvas.tool == "crop"):
+            return                           # the picture already shows this change or a newer one
+        self._shown_gen = r["gen"]
+        self._display(r, "quarter")
+        if r["final"] and r["gen"] == self._gen and not self._refine.isActive():
+            self._update_current_thumb()     # the draft is the finished picture at 25%
 
     def _request_proof(self, final=False):
         """Ask for a new render without a draft: for changes to the export settings
@@ -11617,17 +16609,20 @@ class MainWindow(QWidget):
         if self.preview_level == "quarter" and proof is None and not self._needs_full_frame():
             self._waiting = False
             self._update_status()
-            self._update_current_thumb()
+            if self._shown_gen == self._gen:     # else the draft does it when it arrives
+                self._update_current_thumb()
             return
         job = {"gen": self._gen, "token": self._token, "sensor": self.sensor, "edit": self._eff.copy(),
                "level": self.preview_level, "frame": self._frame_size(), "options": self._view_options(),
-               "proof": proof, "proof_view": self.cmb_proof_view.currentData()}
-        self.preview_worker.submit(self.renderer.render, job)
+               "proof": proof, "proof_view": self.cmb_proof_view.currentData(),
+               "compare": proof is not None and self.proof_compare, "scope": self._scope_kind()}
+        self.preview_worker.submit(render_preview, self.renderer, job)
 
     def _preview_done(self, result):
         if result.get("gen") != self._gen or result.get("token") != self._token or self.sensor is None:
             return                           # superseded by a newer change, or another image is open now
         self._waiting = False
+        self._shown_gen = result["gen"]
         self._display(result, result["level"])
         self._update_current_thumb()
         self._update_hot_info()
@@ -11639,18 +16634,21 @@ class MainWindow(QWidget):
         self._message("The preview could not be rendered: " + text.strip().splitlines()[-1], timeout=8000)
 
     def _display(self, r, level):
-        if r["cropping"]:
+        if r["cropping"] and not self.canvas.dragging_crop():
             self.canvas.set_crop(r["crop"])
         img, frame = r["img"], r["frame"]
         self._shown_proof = r.get("proof")
         if self._shown_proof is not None:
             self._show_proof_result(self._shown_proof)
         self._shown, self._shown_level, self._crop_size = img, level, r["crop_size"]
+        self._shown_scope, self._shown_cropping = r.get("scope"), r["cropping"]
+        self.curve_editor.set_histogram(self._shown_scope["hist"] if self._shown_scope else None)
         if self.hud.isVisible():
-            self.hud.set_image(img)
+            self.hud.set_image(img, self._shown_scope)
         elif self.hud.opts.get("visible", True):
             self._set_scope_visible(True)
-        self.canvas.set_image(r["view"], frame[0], frame[1])
+        self._sync_compare()
+        self.canvas.set_image(r["view"], frame[0], frame[1], r.get("compare"))
         cw, ch = r["crop_size"]
         self.lbl_crop.setText(f"Output: {cw} × {ch} px" + ("   Double-click inside the frame, or "
                               "press 'Done cropping', to apply." if r["cropping"] else ""))
@@ -11664,10 +16662,11 @@ class MainWindow(QWidget):
             self.lbl_dims.setText("")
             self.lbl_flag.setText("")
             self.lbl_dims.hide()
+            self._fit_topbar()
             return
         name = os.path.basename(self.current)
         self.lbl_file.setText(name)
-        self.lbl_file.setMinimumWidth(int(QFontMetricsF(self.lbl_file.font()).horizontalAdvance(name)) + 2)
+        self.lbl_file.setMinimumWidth(min(200, int(QFontMetricsF(self.lbl_file.font()).horizontalAdvance(name)) + 2))
         if self._shown_level is None:
             return
         fw, fh = self._frame_size()
@@ -11675,20 +16674,20 @@ class MainWindow(QWidget):
         dims = f"{fw} × {fh}" if (cw, ch) == (fw, fh) else f"{fw} × {fh}  →  {cw} × {ch}"
         proof = self._shown_proof
         if proof is None and self._shown_level != "full" and not self._waiting:
-            dims += f"   ·   preview {int(RESOLUTION_SCALE[self._shown_level] * 100)}%"
+            dims += f", preview {int(RESOLUTION_SCALE[self._shown_level] * 100)}%"
         self.lbl_dims.setText(dims)
-        self.lbl_dims.setVisible(self.width() >= 1150)
         flags = []
         if self.before_on:
             flags.append("Before")
         if proof is not None:                    # the full details are in the export preview menu
-            text = "As exported · " + EXPORT_FORMATS[proof['fmt']][0].split('  (')[0]
+            text = "As exported: " + EXPORT_FORMATS[proof['fmt']][0].split('  (')[0]
             if proof["bytes"] is not None:
-                text += f" · {human_size(proof['bytes'])}"
+                text += f", {human_size(proof['bytes'])}"
             flags.append(text)
         if self._waiting:
             flags.append("Rendering…")
-        self.lbl_flag.setText("   ·   ".join(flags))
+        self.lbl_flag.setText("      ".join(flags))          # a gap, not a separator glyph
+        self._fit_topbar()
 
     def _message(self, text, timeout=4000):
         self.toast.show_message(text, timeout=timeout)
@@ -11712,7 +16711,7 @@ class MainWindow(QWidget):
             return
         f = pos / float(self.sl_zoom.maximum())
         z = fit * (top / fit) ** f
-        self.canvas.set_zoom(z / 100.0)
+        self.canvas.set_zoom(z / 100.0, animate=False)
 
     # ------------------------------------------------------------ develop controls
     def _busy(self):
@@ -11751,12 +16750,78 @@ class MainWindow(QWidget):
             self._loading = False
         self._changed()
 
+    def _basic_sliders(self):
+        """The Lightroom-style basic sliders by Edit field."""
+        return {"contrast": self.sl_contrast, "tone_highlights": self.sl_tone_hi, "tone_shadows": self.sl_tone_sh,
+                "whites": self.sl_whites, "blacks": self.sl_blacks, "texture": self.sl_texture,
+                "clarity": self.sl_clarity, "dehaze": self.sl_dehaze, "saturation": self.sl_saturation}
+
+    @staticmethod
+    def _presence_summary(e):
+        names = {"texture": "Texture", "clarity": "Clarity", "dehaze": "Dehaze"}
+        moved = [(names[f], getattr(e, f)) for f in names if getattr(e, f)]
+        if not moved:
+            return "None"
+        if len(moved) == 1:
+            return f"{moved[0][0]} {moved[0][1]:+d}"
+        return f"{len(moved)} changes"
+
+    @staticmethod
+    def _colour_summary(e):
+        mode = dict((k, l) for l, k in COLOUR_MODES).get("adobe" if e.render != "sony" else e.sony_curve, "")
+        moved = [(n, v) for n, v in (("contrast", e.contrast), ("saturation", e.saturation)) if v]
+        if len(moved) == 1:
+            return f"{mode}, {moved[0][0]} {moved[0][1]:+d}"
+        return f"{mode}, contrast and saturation" if moved else mode
+
+    @staticmethod
+    def _curve_summary(e):
+        bent = [label for i, (_k, label) in enumerate(TONE_CURVE_CHANNELS)
+                if tone_curve_points(e.tone_curve, i) != TONE_CURVE_LINE]
+        if not bent:
+            return "None"
+        return bent[0] if len(bent) == 1 else f"{len(bent)} curves"
+
+    def _scope_kind(self):
+        """What the render threads work out for the scope, and for the tone curve's histogram
+        while its card is open."""
+        kind = self.hud.data_kind()
+        if kind is None and "curve" in self.cards and self.cards["curve"].is_open():
+            kind = ("Histogram", 100)
+        return kind
+
+    def _curve_channel_changed(self, key):
+        i = [k for k, _l in TONE_CURVE_CHANNELS].index(key)
+        self.curve_editor.set_channel(i)
+        self._update_curve_label()
+
+    def _curve_changed(self):
+        if self._busy():
+            return
+        self.edit.tone_curve = self.curve_editor.curves()
+        self._update_curve_label()
+        self._changed()
+
+    def _update_curve_label(self):
+        sel = self.curve_editor.selected()
+        if sel is None:
+            n = len(tone_curve_points(self.edit.tone_curve, self.curve_editor.channel()))
+            self.lbl_curve.setText("Click the line to add a point." if n < TONE_CURVE_POINTS else
+                                   "7 points, the most a curve takes.")
+        else:                                    # on the 0..255 scale people know, from IDC's 0..511
+            self.lbl_curve.setText(f"Input {sel[0] * 255 / TONE_CURVE_MAX:.0f}, "
+                                   f"output {sel[1] * 255 / TONE_CURVE_MAX:.0f}")
+        self.btn_curve_reset.setEnabled(self.sensor is not None and tone_curve_points(
+            self.edit.tone_curve, self.curve_editor.channel()) != TONE_CURVE_LINE)
+
     def _tone_changed(self, *_):
         if self._busy():
             return
         e = self.edit
         e.exposure = round(self.sl_exp.value(), 2)
         e.black_point = int(round(self.sl_black.value()))
+        for f, sl in self._basic_sliders().items():
+            setattr(e, f, int(round(sl.value())))
         e.rolloff = self.sw_rolloff.isChecked()
         e.highlights = self.sw_highlights.isChecked()
         e.ir = self.sw_ir.isChecked()
@@ -11915,24 +16980,329 @@ class MainWindow(QWidget):
         if tool == "crop" and entry is not None and "crop" in entry.off:
             entry.off.discard("crop")
             self.cards["crop"].set_on(True)
+        if tool == "mask" and entry is not None and "masks" in entry.off:
+            entry.off.discard("masks")
+            self.cards["masks"].set_on(True)
+            self._changed(rerender=False)
+        if tool != "mask":
+            self.canvas.mask_mode = "edit"
         self.canvas.set_tool(tool)
-        for name, b in (("pan", self.btn_pan), ("crop", self.btn_crop), ("pick", self.btn_pick)):
+        for name, b in (("pan", self.btn_pan), ("crop", self.btn_crop), ("pick", self.btn_pick),
+                        ("mask", self.btn_mask)):
             b.setChecked(name == tool)
         self.btn_pick_wb.setChecked(tool == "pick")
         self.btn_crop_tool.setChecked(tool == "crop")
         self.btn_crop_tool.setText("Done cropping" if tool == "crop" else "Edit crop")
         if tool == "crop" and not self.cards["crop"].is_open():
             self.cards["crop"].set_open(True)
+        if tool == "mask" and not self.cards["masks"].is_open():
+            self.cards["masks"].set_open(True)
+        self._load_mask_controls()
         if self.sensor is None or not refresh:
             return
+        if (was == "mask") != (tool == "mask") and (was == "crop") == (tool == "crop"):
+            self._sync_proof_controls()
+            self._request()                  # the overlay and the export preview come or go
         if (was == "crop") != (tool == "crop"):
             if was == "crop":
                 self._crop_finished()
-                self.entries[self.current].edited = True
                 self._changed(rerender=False)
             self._sync_proof_controls()
             self.canvas.request_fit()
             self._request()
+
+    # ------------------------------------------------------------ masks (v21.0.11)
+    def _selected_mask(self):
+        masks = self.edit.masks if self.sensor is not None else ()
+        i = self.mask_sel
+        return (i, masks[i]) if i is not None and 0 <= i < len(masks) else (None, None)
+
+    def _mask_name(self, kind):
+        base = {"brush": "Brush", "linear": "Linear", "radial": "Radial"}[kind]
+        used = set()
+        for m in self.edit.masks:
+            head, _sp, tail = m["name"].rpartition(" ")
+            if head == base and tail.isdigit():
+                used.add(int(tail))
+        n = 1
+        while n in used:
+            n += 1
+        return f"{base} {n}"
+
+    def _brush_radius(self):
+        """The brush's radius as a fraction of the sensor's long edge: size 1 is a few
+        pixels across, 50 about a thirtieth of the frame, 100 about half of it."""
+        return 0.004 * 60.0 ** ((self.brush["size"] - 1) / 99.0)
+
+    def _mask_section_on(self):
+        entry = self.entries.get(self.current)
+        if entry is not None and "masks" in entry.off:
+            entry.off.discard("masks")
+            self.cards["masks"].set_on(True)
+
+    def _overlay_mask(self):
+        """The mask the picture shows tinted red: the selected one, with the mask tool."""
+        if self.canvas.tool != "mask" or not self.mask_overlay or self.before_on:
+            return None
+        entry = self.entries.get(self.current)
+        if entry is not None and "masks" in entry.off:
+            return None
+        return self._selected_mask()[1]
+
+    def _sync_canvas_masks(self):
+        if self.sensor is None:
+            self.canvas.set_masks((), None, None, "edit", {"size": 0.03, "feather": 50, "erase": False})
+            return
+        h, w = self.sensor["cfa"].shape
+        i, _m = self._selected_mask()
+        self.canvas.set_masks(self.edit.masks, i, ViewMap(self._eff, (w, h)), self.canvas.mask_mode,
+                              {"size": self._brush_radius(), "feather": self.brush["feather"],
+                               "erase": self.brush["erase"]})
+
+    def _sync_masks(self):
+        self._load_mask_controls()
+        if self.sensor is not None:
+            self._sync_canvas_masks()
+
+    def _mask_hint(self, m, mode):
+        if self.sensor is None:
+            return ""
+        if mode == "new_brush":
+            return "Paint on the picture to make a new brush mask. Hold Alt to erase; [ and ] change the size."
+        if mode == "new_linear":
+            return "Drag on the picture from where the change is full to where it fades out."
+        if mode == "new_radial":
+            return "Drag on the picture outwards from the middle of the oval."
+        if not self.edit.masks:
+            return ("Masks change part of the picture. Paint one with the brush, or draw a linear or radial "
+                    "gradient.")
+        if m is None:
+            return "Click a mask to change it."
+        if self.canvas.tool != "mask":
+            text = "Click the mask again to see it on the picture."
+        elif m["kind"] == "brush":
+            text = "Paint to add to this mask. Hold Alt to erase; [ and ] change the size."
+        elif m["kind"] == "linear":
+            text = "Drag the pin to move it, an outer line to change how far it fades, or the middle line to turn it."
+        else:
+            text = "Drag the pin to move it, a handle to change its size, or its edge to turn it."
+        if not mask_active(m) and m.get("on", True):
+            text += " Then move a slider below."
+        return text
+
+    def _load_mask_controls(self):
+        """The mask list, the selected mask's settings and the hint, from the open image."""
+        on = self.sensor is not None
+        masks = self.edit.masks if on else ()
+        if self._mask_path != self.current:
+            self._mask_path = self.current
+            self.mask_sel = None
+            self.canvas.mask_mode = "edit"
+        if self.mask_sel is not None and not 0 <= self.mask_sel < len(masks):
+            self.mask_sel = None
+        sel = self.mask_sel
+        sig = (tuple((m["name"], m["kind"], m["on"]) for m in masks), sel, on)
+        if sig != self._mask_rows_sig:
+            self._mask_rows_sig = sig
+            lay = self.mask_rows_lay
+            while lay.count():
+                w = lay.takeAt(0).widget()
+                if w is not None:
+                    w.setParent(None)
+                    w.deleteLater()
+            for i, m in enumerate(masks):
+                row = QWidget()
+                name = GlassButton(m["name"], m["kind"], "pre", "Select this mask", True)
+                name.setChecked(i == sel)
+                name.clicked.connect(lambda _c=False, i=i: self._select_mask(i))
+                sw = Switch(m["on"], small=True)
+                sw.setToolTip("Turn this mask off without losing it")
+                sw.toggled.connect(lambda v, i=i: self._mask_switched(i, v))
+                delete = GlassButton("", "close", "ib", f"Delete “{m['name']}”  (Delete)")
+                delete.clicked.connect(lambda _c=False, i=i: self._delete_mask(i))
+                row.setLayout(hrow(name, sw, delete, spacing=6, stretch={0: 1}))
+                lay.addWidget(row)
+            self.mask_rows.setVisible(bool(masks))
+        m = masks[sel] if sel is not None else None
+        self._loading = True
+        try:
+            self.mask_detail.setVisible(m is not None)
+            if m is not None:
+                self.sw_mask_invert.setChecked(m["invert"])
+                self.mask_brush_box.setVisible(m["kind"] == "brush")
+                self.sl_mask_feather.setVisible(m["kind"] == "radial")
+                if m["kind"] == "radial":
+                    self.sl_mask_feather.set_value(m["feather"])
+                for k, sl in self.mask_sliders.items():
+                    if sl.value() != m["adj"][k]:
+                        sl.set_value(m["adj"][k])
+            self.sw_mask_overlay.setChecked(self.mask_overlay)
+            self.seg_brush.set_key("erase" if self.brush["erase"] else "paint")
+            self.sl_brush_size.set_value(self.brush["size"])
+            self.sl_brush_feather.set_value(self.brush["feather"])
+        finally:
+            self._loading = False
+        mode = self.canvas.mask_mode if self.canvas.tool == "mask" else "edit"
+        for b, k in ((self.btn_mask_brush, "new_brush"), (self.btn_mask_linear, "new_linear"),
+                     (self.btn_mask_radial, "new_radial")):
+            b.setChecked(mode == k)
+        self.lbl_mask_hint.setText(self._mask_hint(m, mode))
+        self.lbl_mask_hint.setVisible(bool(self.lbl_mask_hint.text()))
+
+    def _mask_start(self, kind):
+        """K, M, Shift+M and the Brush, Linear and Radial buttons: the next brush stroke, or
+        the next gradient drawn on the picture, makes a new mask. Again: back to the selected one."""
+        if self.sensor is None:
+            self._load_mask_controls()
+            return
+        mode = "new_" + kind
+        again = self.canvas.tool == "mask" and self.canvas.mask_mode == mode
+        if self.canvas.tool != "mask":
+            self._set_tool("mask")
+        self.canvas.mask_mode = "edit" if again else mode
+        self._sync_masks()
+
+    def _apply_requested(self):
+        """Enter, Esc or a double-click in the crop frame: leave the tool (with the mask tool,
+        Esc first gives up drawing a new mask)."""
+        if self.canvas.tool == "mask" and self.canvas.mask_mode != "edit":
+            self.canvas.mask_mode = "edit"
+            self._sync_masks()
+            return
+        self._set_tool("pan")
+
+    def _select_mask(self, i):
+        if self.sensor is None or not 0 <= i < len(self.edit.masks):
+            return
+        self.mask_sel = i
+        self.canvas.mask_mode = "edit"
+        if self.canvas.tool != "mask":
+            self._set_tool("mask")           # (asks for the picture with the overlay)
+            return
+        self._sync_masks()
+        self._request()                      # the overlay follows the selection
+
+    def _set_masks(self, masks):
+        self.edit.masks = tuple(masks)
+        self._changed()
+        self._load_mask_controls()
+
+    def _replace_mask(self, i, m):
+        masks = list(self.edit.masks)
+        if 0 <= i < len(masks) and masks[i] != m:
+            masks[i] = m
+            self._set_masks(masks)
+
+    def _mask_changed(self, i, m):
+        self._replace_mask(i, m)
+
+    def _mask_adjusted(self, key, value):
+        if self._loading:
+            return
+        i, m = self._selected_mask()
+        if m is None:
+            return
+        adj = dict(m["adj"])
+        adj[key] = round(float(value), 2) if key == "exposure" else int(round(value))
+        self._replace_mask(i, dict(m, adj=adj))
+
+    def _mask_invert(self, on):
+        if self._loading:
+            return
+        i, m = self._selected_mask()
+        if m is not None:
+            self._replace_mask(i, dict(m, invert=bool(on)))
+
+    def _mask_feather(self, value):
+        if self._loading:
+            return
+        i, m = self._selected_mask()
+        if m is not None and m["kind"] == "radial":
+            self._replace_mask(i, dict(m, feather=int(round(value))))
+
+    def _mask_switched(self, i, on):
+        if 0 <= i < len(self.edit.masks):
+            self._replace_mask(i, dict(self.edit.masks[i], on=bool(on)))
+
+    def _mask_created(self, m):
+        """A gradient was drawn on the picture."""
+        if self.sensor is None:
+            return
+        self._mask_section_on()
+        m = dict(m, name=self._mask_name(m["kind"]))
+        self.mask_sel = len(self.edit.masks)
+        self.canvas.mask_mode = "edit"
+        self._set_masks(self.edit.masks + (m,))
+
+    def _stroke_painted(self, stroke):
+        """A brush stroke: it goes into the selected brush mask, or starts a new one."""
+        if self.sensor is None:
+            return
+        self._mask_section_on()
+        stroke = dict(stroke, pts=[[round(q[0], 5), round(q[1], 5)] for q in stroke["pts"]],
+                      size=round(stroke["size"], 6))          # (a hundredth of a pixel: keeps the edits file small)
+        masks = list(self.edit.masks)
+        i, m = self._selected_mask()
+        if self.canvas.mask_mode == "new_brush" or m is None or m["kind"] != "brush":
+            if stroke["erase"]:
+                return                       # nothing to take paint away from
+            m = new_mask("brush", self._mask_name("brush"))
+            i = len(masks)
+            masks.append(m)
+            self.mask_sel = i
+            self.canvas.mask_mode = "edit"
+        masks[i] = dict(m, strokes=list(m["strokes"]) + [stroke])
+        self._set_masks(masks)
+
+    def _delete_mask(self, i=None):
+        i = self.mask_sel if i is None else i
+        masks = list(self.edit.masks) if self.sensor is not None else []
+        if i is None or not 0 <= i < len(masks):
+            return
+        gone = masks.pop(i)
+        if self.mask_sel == i:
+            self.mask_sel = None
+        elif self.mask_sel is not None and self.mask_sel > i:
+            self.mask_sel -= 1
+        self._set_masks(masks)
+        self._note(f"Deleted “{gone['name']}”. Undo (Ctrl+Z) brings it back.")
+
+    def _save_masking(self):
+        self.settings.setValue("masking_v21", json.dumps({"overlay": bool(self.mask_overlay),
+                                                          "size": self.brush["size"],
+                                                          "feather": self.brush["feather"]}))
+
+    def _overlay_toggled(self, on=None):
+        if self._loading:
+            return
+        self.mask_overlay = (not self.mask_overlay) if on is None else bool(on)
+        self._save_masking()
+        self._load_mask_controls()
+        if self.canvas.tool == "mask" and self.sensor is not None:
+            self._request()
+
+    def _brush_changed(self, *_):
+        if self._loading:
+            return
+        self.brush["size"] = int(round(self.sl_brush_size.value()))
+        self.brush["feather"] = int(round(self.sl_brush_feather.value()))
+        self.brush["erase"] = self.seg_brush.key() == "erase"
+        self._save_masking()
+        if self.sensor is not None:
+            self._sync_canvas_masks()
+
+    def _brush_step(self, direction):
+        """[ and ]: the brush a step smaller or larger."""
+        self.brush["size"] = min(100, max(1, self.brush["size"] + 5 * direction))
+        self._loading = True
+        try:
+            self.sl_brush_size.set_value(self.brush["size"])
+        finally:
+            self._loading = False
+        self._save_masking()
+        if self.sensor is not None:
+            self._sync_canvas_masks()
+
 
     def _orient(self, what):
         if self.sensor is None:
@@ -11989,7 +17359,6 @@ class MainWindow(QWidget):
         fw, fh = self._frame_size(self.edit)
         self.edit.crop = effective_crop(self.edit.crop, self.edit.straighten, fw, fh)
         self.canvas.set_crop(self.edit.crop)
-        self.entries[self.current].edited = True
         self._changed(rerender=False)
 
     def _reset_crop(self, *_):
@@ -12048,6 +17417,7 @@ class MainWindow(QWidget):
             self._loading_proof = False
         on = self.btn_proof.isChecked()
         self.cmb_proof_view.setEnabled(on and format_lossy(o) and o.fmt != "dng")
+        self.sw_proof_compare.setEnabled(on and o.fmt != "dng")
         if not on:
             self.lbl_proof.setText("Turn on Export preview to see the picture as this file will hold it.")
         elif o.fmt == "dng":
@@ -12055,6 +17425,8 @@ class MainWindow(QWidget):
                                    "picture shown is this app's own rendering.")
         elif self.canvas.tool == "crop":
             self.lbl_proof.setText("The export preview comes back when you finish cropping.")
+        elif self.canvas.tool == "mask":
+            self.lbl_proof.setText("The export preview comes back when you leave the mask tool.")
         elif self._shown_proof is not None:
             self._show_proof_result(self._shown_proof)
 
@@ -12063,7 +17435,7 @@ class MainWindow(QWidget):
         w, h = p["size"]
         lines = [f"{w} × {h} px"]
         if p["bytes"] is not None:
-            lines[0] += f"   ·   about {human_size(p['bytes'])}"
+            lines[0] += f", about {human_size(p['bytes'])}"
             if p["quality"] is not None:
                 lines.append(f"Quality {p['quality']}{' dB' if p['fmt'] == 'jp2' else ''} is the highest "
                              f"that fits {p['target_kb']} KB.")
@@ -12078,14 +17450,29 @@ class MainWindow(QWidget):
         self._sync_proof_controls()
         if not self.btn_proof.isChecked():
             self._shown_proof = None
-        self.canvas.request_fit()
-        self._request()
+        self._request()                          # (the view stays where it is: Canvas.set_image keeps it)
+
+    def _proof_compare_toggled(self, on):
+        self.proof_compare = bool(on)
+        self.settings.setValue("proof_compare_v21", "true" if on else "false")
+        self._sync_compare()
+        if self._proof_options() is not None:
+            self._request_proof()                # the export preview brings the preview's side too
+
+    def _sync_compare(self):
+        """The compare slider shows while the export preview does and it is switched on."""
+        right = "Difference" if self.cmb_proof_view.currentData() == "difference" else "Export"
+        self.canvas.set_compare(self.proof_compare and self._proof_options() is not None, ("Preview", right))
 
     def _export_options_changed(self):
         self._save_export_options()
         self._sync_proof_controls()
+        self._sync_compare()
         if self._proof_options() is not None:
             self._request_proof()
+        elif self._shown_proof is not None:      # a DNG has no export preview: back to the plain preview
+            self._shown_proof = None
+            self._request()
 
     def _proof_format_changed(self, *_):
         if self._loading_proof:
@@ -12093,7 +17480,6 @@ class MainWindow(QWidget):
         fmt = self.cmb_proof_fmt.currentData()
         if fmt and fmt != self.export_opts.fmt:
             self.export_opts.fmt = fmt
-            self.canvas.request_fit()
             self._export_options_changed()
 
     def _proof_quality_changed(self, *_):
@@ -12111,10 +17497,10 @@ class MainWindow(QWidget):
         if self.sensor is not None:
             eff = self._effective(before=False)
             estimate = lambda o: estimate_export_size(self.sensor, eff, o, self.meta)  # noqa: E731
-        dlg = ExportDialog(self, self.export_opts, "Export settings", estimate, settings_only=True)
+        sample = (self.current, self.entries[self.current].taken) if self.current in self.entries else None
+        dlg = ExportDialog(self, self.export_opts, "Export settings", estimate, settings_only=True, sample=sample)
         if dlg.exec():
             self.export_opts = dlg.options()
-            self.canvas.request_fit()
             self._export_options_changed()
 
     # ------------------------------------------------------------ batch: sync + export
@@ -12125,19 +17511,172 @@ class MainWindow(QWidget):
         if not targets:
             self._message("Tick the other images you want to copy these edits to.")
             return
-        dlg = SyncDialog(self, len(targets))
+        dlg = SyncDialog(self, len(targets), self._copy_groups)
         if not dlg.exec():
             return
         groups = dlg.groups()
         if not groups:
             return
-        source = self._effective(resolve=False, before=False)
-        for p in targets:
-            entry = self.entries[p]
-            entry.edit = sync_edit(source, entry.edit, groups)
-            entry.edited = True
-            self._queue_thumb(p)
+        self._remember_groups(groups)
+        self._apply_settings(self._effective(resolve=False, before=False), groups, targets)
         self._message(f"Edits copied to {len(targets)} image{'s' if len(targets) != 1 else ''}.")
+
+    # ----- copy, paste and presets (v21.0.10)
+    def _remember_groups(self, groups):
+        self._copy_groups = set(groups)
+        self.settings.setValue("copy_groups_v21", json.dumps(sorted(groups)))
+
+    def _note(self, text):
+        """A short confirmation; left out while an export shows its progress in the same place."""
+        if self._export_thread is None:
+            self._message(text, 3000)
+
+    def _apply_settings(self, source, groups, paths, only=None):
+        """Copy these groups of `source` (an Edit) onto each image (with `only`, just those
+        fields). The open image changes at once (one undo step); the others get new
+        thumbnails. Sections the copy touches are switched on, so what was copied shows."""
+        sections = {section_of_field(f) for label, fields in SYNC_GROUPS if label in groups for f in fields
+                    if only is None or f in only}
+        for p in paths:
+            entry = self.entries.get(p)
+            if entry is None:
+                continue
+            new = sync_edit(source, entry.edit, groups, only)
+            entry.off -= sections
+            if p == self.current and self.sensor is not None:
+                self._flush_history()
+                geometry = (self.edit.rot_k, self.edit.flip, self.edit.straighten, tuple(self.edit.crop))
+                resolve_edit(new, self.sensor, self._quarter_dn())
+                entry.edit = self.edit = new
+                if self.canvas.tool == "crop":
+                    self._set_tool("pan", refresh=False)
+                self._load_controls()
+                if geometry != (new.rot_k, new.flip, new.straighten, tuple(new.crop)):
+                    self.canvas.request_fit()
+                self._changed()
+            else:
+                entry.edit = new
+                self._set_edited(entry)
+                self._queue_thumb(p)
+        self._save_edits()
+
+    def _copy_settings(self, *_):
+        """Ctrl+Shift+C: choose what to copy from the open image."""
+        if self.sensor is None:
+            self._message("Open an image first.")
+            return
+        self.pop_presets.close_menu()
+        name = os.path.basename(self.current)
+        dlg = GroupsDialog(self, f"Copy the settings of {name}", "Copy", self._copy_groups)
+        if not dlg.exec() or not dlg.groups():
+            return
+        self._remember_groups(dlg.groups())
+        self._copied = (self._effective(resolve=False, before=False), dlg.groups(), name)
+        self._note("Settings copied. Ctrl+Shift+V pastes them.")
+
+    def _paste_settings(self, *_):
+        """Ctrl+Shift+V: the copied settings onto the open image, or every highlighted one."""
+        self.pop_presets.close_menu()
+        if self._copied is None:
+            self._message("Copy an image's settings first  (Ctrl+Shift+C).")
+            return
+        paths = self._mark_targets()
+        if not paths:
+            self._message("Open an image first.")
+            return
+        source, groups, name = self._copied
+        self._apply_settings(source, groups, paths)
+        self._note(f"Pasted the settings of {name} onto " +
+                   (os.path.basename(paths[0]) if len(paths) == 1 else f"{len(paths)} images") + ".")
+
+    def _store_presets(self):
+        self.settings.setValue("develop_presets_v21", json.dumps(self.presets))
+
+    def _open_presets_menu(self, *_):
+        if self.pop_presets.is_open():
+            self.pop_presets.close_menu()
+            return
+        self._fill_presets_menu()
+        self.btn_presets.setChecked(True)
+        g = self.btn_defaults.mapTo(self, QPoint(self.btn_defaults.width() + 6, self.btn_defaults.height() + 13))
+        self.pop_presets.open_at(g, "tr")
+
+    def _fill_presets_menu(self):
+        lay = self.preset_rows_lay
+        while lay.count():
+            w = lay.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        on = self.sensor is not None
+        if not self.presets:
+            lay.addWidget(muted_label("No presets yet. Set an image up the way you like, then save its "
+                                      "settings here to use them again in one click."))
+        for i, preset in sorted(enumerate(self.presets), key=lambda t: t[1]["name"].casefold()):
+            row = QWidget()
+            groups = [label for label, _f in SYNC_GROUPS if label in preset["groups"]]
+            apply = GlassButton(preset["name"], None, "pre", "Holds: " + "; ".join(groups))
+            apply.setEnabled(on)
+            apply.clicked.connect(lambda _c=False, i=i: self._apply_preset(i))
+            delete = GlassButton("", "close", "ib", f"Delete the preset \u201c{preset['name']}\u201d")
+            delete.clicked.connect(lambda _c=False, i=i: self._delete_preset(i))
+            h = hrow(apply, delete, spacing=2, stretch={0: 1})
+            row.setLayout(h)
+            lay.addWidget(row)
+        self.btn_save_preset.setEnabled(on)
+        self.btn_copy_settings.setEnabled(on)
+        self.btn_paste_settings.setEnabled(on and self._copied is not None)
+
+    def _apply_preset(self, index):
+        if not 0 <= index < len(self.presets):
+            return
+        paths = self._mark_targets()
+        if not paths:
+            self._message("Open an image first.")
+            return
+        preset = self.presets[index]
+        self.pop_presets.close_menu()
+        # only what the preset holds: one saved before v21.0.13 has no contrast in its colour group
+        self._apply_settings(clean_edit(preset["edit"]), set(preset["groups"]), paths, only=set(preset["edit"]))
+        self._note(f"Applied \u201c{preset['name']}\u201d to " +
+                   (os.path.basename(paths[0]) if len(paths) == 1 else f"{len(paths)} images") + ".")
+
+    def _save_preset(self, *_):
+        if self.sensor is None:
+            self._message("Open an image first.")
+            return
+        self.pop_presets.close_menu()
+        dlg = GroupsDialog(self, "Save the settings as a preset", "Save", None, name="",
+                           names=[p["name"] for p in self.presets], heading="What the preset holds")
+        if not dlg.exec() or not dlg.name() or not dlg.groups():
+            return
+        name, groups = dlg.name(), dlg.groups()
+        rec = {"name": name, "groups": [label for label, _f in SYNC_GROUPS if label in groups],
+               "edit": edit_groups_values(self._effective(resolve=False, before=False), groups)}
+        for i, p in enumerate(self.presets):
+            if p["name"].casefold() == name.casefold():
+                self.presets[i] = rec
+                break
+        else:
+            self.presets.append(rec)
+        self._store_presets()
+        self._note(f"Saved the preset \u201c{name}\u201d.")
+
+    def _delete_preset(self, index):
+        if not 0 <= index < len(self.presets):
+            return
+        gone = self.presets.pop(index)
+        self._store_presets()
+        self._fill_presets_menu()
+
+        def undo():
+            self.presets.insert(min(index, len(self.presets)), gone)
+            self._store_presets()
+            if self.pop_presets.is_open():
+                self._fill_presets_menu()
+            self.toast.dismiss()
+        if self._export_thread is None:
+            self.toast.show_message(f"Deleted the preset \u201c{gone['name']}\u201d.", [("Undo", undo)], 6000)
 
     def _export(self, ticked):
         paths = self._checked_paths() if ticked else ([self.current] if self.current else [])
@@ -12150,7 +17689,7 @@ class MainWindow(QWidget):
         if self.sensor is not None:
             eff = self._effective(before=False)
             estimate = lambda o: estimate_export_size(self.sensor, eff, o, self.meta)  # noqa: E731
-        dlg = ExportDialog(self, self.export_opts, heading, estimate)
+        dlg = ExportDialog(self, self.export_opts, heading, estimate, sample=(paths[0], self.entries[paths[0]].taken))
         if not dlg.exec():
             return
         self.export_opts = dlg.options()
@@ -12166,7 +17705,7 @@ class MainWindow(QWidget):
             try:
                 os.makedirs(opts.out_dir, exist_ok=True)
             except OSError as exc:
-                QMessageBox.critical(self, "Export", f"Cannot use that folder:\n{exc}")
+                show_message(self, "Cannot export to that folder", str(exc))
                 return
         jobs = []
         for path in paths:                       # snapshot the edits: later changes do not affect this run
@@ -12182,6 +17721,8 @@ class MainWindow(QWidget):
         self._update_counts()
         self.toast.show_message(f"Preparing to export {len(jobs)} image{'s' if len(jobs) != 1 else ''}…",
                                 [("Cancel", thread.cancel)], timeout=0, progress=0.0)
+        self._taskbar_clear.stop()
+        self.taskbar.progress(0, len(jobs))
         thread.start()
 
     def _export_progress(self, index, name):
@@ -12189,7 +17730,8 @@ class MainWindow(QWidget):
         if thread is None:
             return
         self.toast.set_progress(index / float(max(1, thread.total)),
-                                f"Exporting {index + 1} of {thread.total}   ·   {name}")
+                                f"Exporting {index + 1} of {thread.total}: {name}")
+        self.taskbar.progress(index, thread.total)
 
     def _export_finished(self, done, errors):
         thread = self._export_thread
@@ -12206,18 +17748,22 @@ class MainWindow(QWidget):
             folder = os.path.dirname(done[-1])
             buttons.append(("Open folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(folder))))
         if errors:
-            text += f"   ·   {len(errors)} failed"
+            text += f", {len(errors)} failed"
 
             def details():
-                box = QMessageBox(self)
-                box.setIcon(QMessageBox.Icon.Warning)
-                box.setWindowTitle("Export problems")
-                box.setText(f"{len(errors)} image{'s' if len(errors) != 1 else ''} could not be exported.")
-                box.setDetailedText("\n".join(errors))
-                box.exec()
+                show_message(self, "Export problems",
+                             f"{len(errors)} image{'s' if len(errors) != 1 else ''} could not be exported.",
+                             "\n".join(errors))
             buttons.append(("Details", details))
         buttons.append(("OK", self.toast.dismiss))
         self.toast.show_message(text, buttons, timeout=0 if errors else 12000)
+        if errors:
+            self.taskbar.error()                 # red until the window is used again (or a while passes)
+            self._taskbar_clear.start()
+        else:
+            self.taskbar.clear()
+        if not self.isActiveWindow():
+            QApplication.alert(self)             # flash the taskbar button: the export has finished
 
     # ------------------------------------------------------------ closing
     def stop_threads(self):
@@ -12226,15 +17772,26 @@ class MainWindow(QWidget):
         if self._export_thread is not None:
             self._export_thread.cancel()
             self._export_thread.wait(60000)
-        for worker in (self.preview_worker, self.thumb_worker):
+        for worker in (self.preview_worker, self.draft_worker, self.thumb_worker):
             if worker.isRunning():
                 worker.shutdown()
+
+    def _save_edits(self, quiet=False):
+        """Write every edited, rated or flagged image to the edits file (see EditStore)."""
+        self._edits_timer.stop()
+        ok = self.edit_store.save([e for e in self.entries.values() if e.edited or e.marked])
+        if not ok and not quiet and not self._edits_warned:
+            self._edits_warned = True
+            self._message("Your edits could not be saved for next time: "
+                          f"{os.path.dirname(self.edit_store.path)} cannot be written to.")
+        return ok
 
     def closeEvent(self, event):
         try:
             self.settings.setValue("window_geometry_v21", self.saveGeometry())
         except Exception:
             pass
+        self._save_edits(quiet=True)
         self.hide()                              # disappear at once; a job in flight may need a moment to end
         self.stop_threads()
         super().closeEvent(event)
@@ -12336,6 +17893,8 @@ def main():
                     area.y() + (area.height() - window.height()) // 2)
     window.show()
     app.aboutToQuit.connect(window.stop_threads)
+    app.aboutToQuit.connect(lambda: window._save_edits(quiet=True))
+    window.restore_library()
     startup = [p for p in sys.argv[1:] if os.path.exists(p)]
     if startup:
         window.add_paths(startup)

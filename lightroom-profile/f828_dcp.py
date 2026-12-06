@@ -442,6 +442,10 @@ def load_converter(path):
             raise ValueError("%s has no %s (not an F828 converter, or too old)" % (path, name))
     if not np.allclose(np.asarray(m.XYZ_TO_RGBE, np.float64), XYZ_TO_RGBE, atol=1e-6):
         raise ValueError("the converter's XYZ_TO_RGBE differs from this module's")
+    if hasattr(m, "SHADOW_COLOUR_CUTOFF"):
+        # The profiles follow IDC itself, which fades colour in deep shadows. Converter v21.0.6
+        # dropped that fade from its own rendering; the fit and the checks keep it.
+        m.SHADOW_COLOUR_CUTOFF = True
     return m
 
 

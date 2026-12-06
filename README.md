@@ -2,7 +2,7 @@
 
 Windows app that converts Sony DSC-F828 RGBE `.SRF` raw files into TIFFs and other formats. It re-implements Sony's discontinued Image Data Converter SR pipeline, including its four-colour demosaic and REAL colour, matching IDC output to within 0.64/255 per pixel. It also ships DCP camera profiles so Lightroom can open F828 raws with accurate colour, not yet recommended due to colour shifts.
 
-![Sony F-828 RGBE RAW Color Converter](docs/screenshot.png)
+![Sony F-828 RGBE RAW Color Converter](docs/screenshot.jpg)
 
 > **Not affiliated with or endorsed by Sony.** "Sony", "DSC-F828" and "Image Data Converter" are trademarks of Sony Group Corporation and are used here only to describe compatibility. This project contains no Sony software.
 
@@ -22,24 +22,29 @@ The .exe is not code-signed, so Windows SmartScreen may warn the first time. Cli
 - **IDC's white-balance presets:** daylight, cloudy, shade, tungsten, fluorescent and flash with Sony's exact gains.
 - **Lightroom and Camera Raw profiles:** two DCP profiles fitted to IDC's REAL and Standard looks.
 - **DNG export with the Sony look embedded:** Lightroom opens the DNG with IDC's colour, white balance and exposure already set.
-- **Export preview:** shows the picture exactly as the saved file will hold it, with its file size.
+- **Export preview:** shows the picture exactly as the saved file will hold it, with its file size, and an optional compare slider to set it against the uncompressed picture.
 
 ### Interface
 
-- **The picture fills the window:** clear glass panels float over it, with the library on the left, Develop on the right and the tools along the top. Tab and Shift+Tab hide the side panels.
-- **Appearance menu:** accent colour, glass tint, blur, rim strength, ambient light, filmstrip and motion, or a standard Windows title bar.
-- **Spring motion:** switches, sliders, cards, menus and panels move like jelly; follows Windows' animation setting and can be turned off.
+- **The picture fills the window:** clear glass panels float over it, with the library on the left, Develop on the right and the tools along the top. Tab and Shift+Tab hide the side panels; F6 moves the keyboard focus into the panels, where Tab steps from control to control.
+- **Appearance menu** (the gear at the top right, or Ctrl+,): accent colour, glass tint, blur, rim strength, corner radius, ambient light, filmstrip and motion, ratings on or off, or a standard Windows title bar.
+- **Motion:** switches, sliders, cards, menus and panels ease into place (Calm), move like jelly (Lively) or stay still (Off); follows Windows' animation setting. F1 lists every keyboard shortcut.
 - **Your own starting settings:** save the current settings as the defaults for new images, or go back to the built-in ones.
 - **Develop sections:** each folds away with a summary and has its own on / off switch and reset.
 - **Undo and redo** per image, and a **Before** view of the starting settings.
+- **Edits are kept between sessions:** every edited image opens with its settings when you start the app again. They are stored in the app's own data folder (`%APPDATA%\F828 RGBE Converter\edits.json`), never next to your raw files, and follow a folder you move or copy.
 
 ### Development
 
 - **Default rendering:** an Adobe-style colour matrix and sRGB curve, as an alternative to Sony colour.
 - **White balance:** temperature and tint sliders, presets, auto, and a click-to-pick white point.
-- **Exposure and black point:** with an optional soft highlight roll-off.
+- **Colour:** Sony Real, Sony Standard or Adobe-style rendering, with Contrast and Saturation. Both are Image Data Converter's own (Sony's S curve on brightness only, and the camera's colour-difference gains), in IDC's own arithmetic.
+- **Tone curve:** Image Data Converter's point curve, for brightness and for red, green and blue: up to seven points per curve on IDC's 0 to 511 grid, drawn over the picture's histogram. The tables it makes are IDC's own, entry for entry, and the camera processor renders them where IDC does.
+- **Tone:** exposure, highlights, shadows, whites and blacks, plus a black point and an optional soft highlight roll-off.
+- **Presence:** texture, clarity and dehaze.
+- **Masks (local adjustments):** a brush, linear gradients and radial gradients, each with its own exposure, contrast, highlights, shadows, whites, blacks, temperature, tint, saturation, texture, clarity and dehaze, as in Lightroom. Drawn and edited on the picture, with a red overlay (O) to see what each one covers.
 - **Highlight reconstruction:** rebuilds clipped highlights from the channels that did not clip.
-- **Demosaic choice:** edge-aware (the starting setting), IDC, or bilinear. Choose IDC for exports that match IDC's own files exactly.
+- **Demosaic choice:** gradient (the sharpest), edge-aware (the starting setting), IDC, or bilinear. Choose IDC for exports that match IDC's own files exactly.
 - **Black level source:** the level the camera recorded in the file (as IDC uses), a level measured from the masked border, or a fixed value.
 - **IR false colour:** an Aerochrome-style false-colour look for infrared shots.
 
@@ -53,8 +58,8 @@ The .exe is not code-signed, so Windows SmartScreen may warn the first time. Cli
 
 ### Viewing
 
-- **Zoom and pan viewer:** fit, 1:1 and any zoom, with drag-to-pan.
-- **Movable scope:** a live histogram (RGB, luma or both, linear or log, with clipping markers), waveform, RGB parade or vectorscope. Drag it to any corner; right-click for its options.
+- **Zoom and pan viewer:** fit, 1:1 (Z) and any zoom, with drag-to-pan.
+- **Movable scope:** a live histogram (RGB, luma or both, linear or log, with clipping markers), waveform, RGB parade or vectorscope. Drag it to any corner, or flick it toward one and it glides there; right-click for its options, including its momentum, glide speed and bounce.
 - **Clipping overlay:** shows blown highlights and blocked shadows.
 - **Preview quality:** 100 %, 50 % or 25 % previews, with a quick draft while you drag a slider.
 - **Image info:** sensor size, camera settings and EXIF from the raw file.
@@ -63,9 +68,12 @@ The .exe is not code-signed, so Windows SmartScreen may warn the first time. Cli
 
 - **Thumbnail library:** add files or whole folders (optionally with subfolders) by button or drag and drop.
 - **Filter by name:** narrows the library as you type.
+- **Ratings and flags:** 0 to 5 stars and pick / reject flags (keys 0 to 5, P, X and U, as in Lightroom, or click them under the open image's name in the library), kept between sessions and shown on every thumbnail. Both can be switched off in the Appearance menu.
+- **Show and sort:** show only picks, rejects, rated, unrated, edited or unedited images; sort by name, date taken, rating, flag or edits.
+- **Copy and paste settings** (Ctrl+Shift+C / Ctrl+Shift+V) onto the open image or every highlighted one, and **presets**: named settings applied in one click from the Presets menu in Develop.
 - **Sync edits:** copies chosen edits from one image to all ticked images.
 - **Filmstrip:** thumbnails along the bottom while the library is hidden.
-- **Batch export:** exports every ticked image in the background, using every CPU core.
+- **Batch export:** exports every ticked image in the background, using every CPU core, with its progress on the Windows taskbar button.
 
 ### Export
 
@@ -77,6 +85,7 @@ The .exe is not code-signed, so Windows SmartScreen may warn the first time. Cli
 - **File-size targets:** the highest quality that fits a size you set.
 - **Metadata:** EXIF and GPS copied from the raw, with an option to leave out the location.
 - **Presets:** ready-made settings for archiving, print, web and small shares.
+- **File names:** a template with the raw's name, the date and time taken, a running number and the folder name.
 
 ## How it recreates Sony's look
 
@@ -91,10 +100,10 @@ Image Data Converter SR has no colour science of its own for the F828. It reprod
 5. **Tone curve:** a 97-point segmented curve stored in each file. REAL and Standard differ only here.
 6. **Luma and colour difference:** `Y = (19 R' + 38 G' + 7 B') / 64` with a contrast gain, and colour differences `R' - G'` and `B' - G'`.
 7. **The REAL colour stage:** each colour difference gets a cross term from the other and a gain, and both are chosen by sign. That makes it a different linear map in each quadrant of the colour plane, with coefficients recorded per shot.
-8. **Chroma suppression and kill:** colour is reduced in deep shadows and bright highlights, and removed on the very steepest edges. The thresholds are re-mapped through the tone curve on every render.
-9. **Output:** 8-bit luma and chroma, 4:2:2 chroma pairs, a 3x3 luma filter, then 8 to 16 bits and YCbCr to RGB. The final scale is exactly 255.5/257.
+8. **Chroma suppression and kill:** colour is reduced in bright highlights and removed on the very steepest edges. The thresholds are re-mapped through the tone curve on every render. IDC also fades colour out of the deepest shadows and raises that cut-off as exposure goes up, which turns brightened shadows grey. Since v21.1.4 the converter leaves the shadow fade out.
+9. **Output:** 8-bit luma and chroma, 4:2:2 chroma pairs, a 3x3 luma filter, then 8 to 16 bits and YCbCr to RGB. The final scale is exactly 255.5/257. IDC's own tone curve, when you set one, acts here: its brightness table on the 16-bit luma before YCbCr to RGB, its red, green and blue tables on the result.
 
-Every step runs in the same integer arithmetic, with the same rounding and clipping, so a full-size export comes out as IDC's own TIFF does.
+Every step runs in the same integer arithmetic, with the same rounding and clipping, so a full-size export comes out as IDC's own TIFF does, apart from the shadow fade left out above.
 
 ### Why earlier attempts fell short
 
@@ -117,6 +126,8 @@ Tested against IDC SR 1.1's own 16-bit TIFF exports of 11 shots, covering natura
 | Flat colour, RMS | 0.10 / 255 |
 | Live preview (faster floating-point path), flat colour | 0.2 / 255 |
 | DNG with the REAL profile embedded, rendered by Adobe's DNG SDK | 20 / 255 median, 65 / 255 worst shot |
+
+These figures include IDC's shadow colour fade, which the converter leaves out since v21.1.4. Without it, tones below about 5 % brightness keep colour that IDC removes. On the three shots re-measured, that adds 0.02 to 0.13 / 255 over every pixel, and up to 0.5 / 255 on dark flat colour.
 
 ## Lightroom and Camera Raw profiles
 
@@ -149,8 +160,8 @@ The colour processor, its output step and IDC's demosaic are compiled with [Numb
 ## Known issues
 
 - Dark-to-mid flat areas are 0.2-0.5/255 low in the dominant colour on some strongly red or blue shots.
-- The camera profiles have been for Lightroom Classic are very much a work in progress and not recommended for use.
-- Various UI and visual consistency bugs as well some features not applying.
+- The camera profiles for Lightroom Classic are very much a work in progress and not recommended for use.
+- Various UI and visual consistency bugs, as well as some features not applying.
 
 ## License
 

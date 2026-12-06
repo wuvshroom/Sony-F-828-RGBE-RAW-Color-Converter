@@ -26,6 +26,8 @@ dist/
 *.webp
 *.exr
 *.xmp
+# ...except the README screenshot
+!docs/screenshot.jpg
 
 # Never commit Sony software or shortcuts to it
 *.lnk

@@ -5,7 +5,8 @@
 Needs numba. Uses a synthetic F828-sized frame and register dump, so no .SRF is needed:
   1. the colour stage and the output step on random inputs and random register settings;
   2. whole exports and previews in several settings, rendered with and without Numba,
-     compared byte for byte.
+     compared byte for byte;
+  3. the interface's glass (bend, colour split and rim reflection) on a random picture.
 Exits with status 1 on any difference.
 """
 import importlib.util
@@ -154,9 +155,11 @@ def check_output16(rng, trials=200):
         cb8 = rng.integers(0, 256, (rows, W)).astype(np.uint8)
         cr8 = rng.integers(0, 256, (rows, W)).astype(np.uint8)
         first = int(rng.integers(0, 2))
-        a = c.idc_output16(y8, cb8, cr8, p, first)
+        luts = None if t % 3 else rng.integers(0, 65536, (4, 65536)).astype(np.uint16)   # random tone curves
+        a = c.idc_output16(y8, cb8, cr8, p, first, luts)
         b = np.empty_like(a)
-        c._nb_output16(y8, cb8, cr8, c._idc_post_vector(p), first, c._IDC_RECIP.astype(np.int64), b)
+        c._nb_output16(y8, cb8, cr8, c._idc_post_vector(p), first, c._IDC_RECIP.astype(np.int64),
+                       c._NO_TONE_LUTS if luts is None else luts, luts is not None, b)
         bad += not np.array_equal(a, b)
     print("output step, %d random settings: %s" % (trials, "identical" if not bad else "%d DIFFER" % bad))
     return bad
@@ -171,6 +174,11 @@ def render_all(s):
     variants = {
         "Sony, 16-bit TIFF": (ed(), dict(fmt="tiff", bits=16)),
         "Sony, exposure +0.7": (ed(exposure=0.7), dict(fmt="tiff", bits=16)),
+        "Sony, IDC contrast +40, saturation -30": (ed(contrast=40, saturation=-30), dict(fmt="tiff", bits=16)),
+        "Sony, IDC tone curve (Y, R and B)": (ed(tone_curve=(((0, 0), (128, 90), (384, 430), (511, 511)),
+                                                              ((0, 20), (511, 511)), c.TONE_CURVE_LINE,
+                                                              ((0, 0), (300, 250), (511, 480)))),
+                                               dict(fmt="tiff", bits=16)),
         "Sony Standard, daylight": (ed(sony_curve="standard", wb_preset="daylight"), dict(fmt="tiff", bits=16)),
         "Sony, highlights, black point": (ed(highlights=True, black_point=50), dict(fmt="tiff", bits=16)),
         "Sony, Adobe RGB JPEG, turned, cropped": (ed(rot_k=1, crop=(0.1, 0.1, 0.8, 0.9)),
@@ -178,6 +186,8 @@ def render_all(s):
         "Sony, edge-aware demosaic": (ed(demosaic="guided"), dict(fmt="tiff", bits=16)),
         "Sony, half size": (ed(), dict(fmt="tiff", bits=16, resolution="half")),
         "default rendering": (ed(render="default"), dict(fmt="tiff", bits=16)),
+        "default rendering, tone curve": (ed(render="default", tone_curve=(((0, 0), (200, 260), (511, 511)),)
+                                             + (c.TONE_CURVE_LINE,) * 3), dict(fmt="tiff", bits=16)),
     }
     out = {}
     for name, (e, o) in variants.items():
@@ -209,6 +219,34 @@ def check_pipeline():
     return bad
 
 
+def check_glass(rng):
+    """The glass fill, numpy steps vs compiled, for every kind of glass and a few sizes."""
+    from PySide6.QtGui import QGuiApplication, QImage
+    from PySide6.QtCore import QRect
+    app = QGuiApplication.instance() or QGuiApplication([])
+    c._warm_up_glass()
+    h, w = 700, 900
+    a = rng.integers(0, 256, (h // 4, w // 4, 4), dtype=np.uint8).repeat(4, 0).repeat(4, 1)
+    a[..., 3] = 255
+    a = np.ascontiguousarray(a)
+    scene = QImage(a.data, w, h, 4 * w, QImage.Format.Format_ARGB32_Premultiplied).copy()
+    bad = 0
+    for kind in c.GLASS_KINDS:
+        for dpr, rect in ((1.0, QRect(30, 40, 300, 420)), (1.5, QRect(0, 0, 420, 57)), (1.25, QRect(600, 500, 290, 200))):
+            out = []
+            for fast in (False, True):
+                c._GLASS_FAST[0] = fast
+                img = c.make_glass(scene, rect, kind, dpr)
+                out.append(np.frombuffer(img.constBits(), np.uint8, img.height() * img.bytesPerLine()).copy())
+            same = np.array_equal(out[0], out[1])
+            bad += not same
+            if not same:
+                print("  glass %-6s dpr %.2f %s: DIFFERENT" % (kind, dpr, rect.getRect()))
+    c._GLASS_FAST[0] = True
+    print("  glass, every kind: %s" % ("identical" if not bad else "%d different" % bad))
+    return bad
+
+
 def main():
     if not c.HAVE_NUMBA:
         sys.exit("numba is not installed (or F828_NO_NUMBA is set): nothing to compare")
@@ -217,8 +255,11 @@ def main():
     bad = check_stage(rng) + check_output16(rng)
     print("exports and previews, numpy vs compiled:")
     bad += check_pipeline()
+    print("interface glass, numpy vs compiled:")
+    bad += check_glass(rng)
     print("ALL IDENTICAL" if not bad else "%d DIFFERENCES" % bad)
     sys.exit(1 if bad else 0)
+
 
 
 if __name__ == "__main__":

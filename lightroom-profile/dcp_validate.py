@@ -25,6 +25,11 @@ on the chart patches of the chart shots, and on the chart's grey ramp. Rendering
 
 Errors are in 8-bit units of the sRGB TIFF (0..255).
 
+    python3 dcp_validate.py --dng [--demosaic bilinear|idc|gradient|guided] FOLDER ...
+checks the converter's own linear DNG export with the Sony look end to end: each shot is
+exported through the converter's export_dng() with the look of its mode, the DNG is read back
+(pixels, AsShotNeutral, BaselineExposure and the embedded profile) and rendered with dng_ref.py.
+
     python3 dcp_validate.py --compare LR-EXPORT.tif IDC.TIF ...
 checks your own Lightroom / Camera Raw export of a shot (sRGB TIFF, full size, no crop) against
 IDC's TIFF the same way (the offset between the two framings is found by correlation): the test
@@ -198,6 +203,47 @@ def validate_file(conv, tif, srf, profiles, log=print):
     return result
 
 
+def validate_dng(conv, tif, srf, demosaic="bilinear", log=print):
+    """The converter's linear DNG (Sony look of the shot's mode) against IDC's TIFF, smooth blocks."""
+    import tempfile
+    import tifffile
+    stem = os.path.basename(srf)[:8].upper()
+    s = conv.read_sensor(srf)
+    mode = s["camera"]["mode"]
+    e = conv.Edit()
+    e.demosaic = demosaic
+    o = conv.ExportOptions()
+    o.fmt, o.dng_kind, o.dng_look, o.dng_own_profile = "dng", "linear", mode, True
+    fd, dst = tempfile.mkstemp(suffix=".dng")
+    os.close(fd)
+    try:
+        conv.export_dng(s, e, o, dst)
+        with open(dst, "rb") as f:
+            tags = D.read_tags(f.read())
+        data = tifffile.imread(dst).astype(np.float64)
+    finally:
+        os.remove(dst)
+    rat = lambda code: np.array([n / d for n, d in tags[code][2]], dtype=np.float64)
+    black, white = rat(50714), float(tags[50717][2][0])
+    camv = (data - black) / (white - black)
+    ren = R.Renderer(D.tags_to_profile(tags), neutral=rat(50728), baseline_exposure=float(rat(50730)[0]))
+    ref = tifffile.imread(tif).astype(np.float32)
+    ref *= np.float32(255.0 / (65535.0 if ref.max() > 255.5 else 255.0))
+    cc, dy, dx, h, w = align(camv[..., 1].astype(np.float32), ref[..., 1])
+    frame = camv[IDC_OFFSET[0] + dy:IDC_OFFSET[0] + dy + h, IDC_OFFSET[1] + dx:IDC_OFFSET[1] + dx + w]
+    rm, rs = blocks(ref[:h, :w])
+    ok = (rs.max(-1) < 2.0) & (rm.min(-1) > 3) & (rm.max(-1) < 252)
+    sat = (rm[ok].max(-1) - rm[ok].min(-1)) > 60
+    bi, bj = np.nonzero(ok)
+    yy = (bi[:, None] * BLOCK + np.arange(BLOCK)[None, :])[:, :, None]
+    xx = (bj[:, None] * BLOCK + np.arange(BLOCK)[None, :])[:, None, :]
+    out = ren(frame[yy, xx].reshape(-1, 4)).reshape(len(bi), BLOCK * BLOCK, 3).mean(1) * 255.0
+    st = stats(out - rm[ok], sat)
+    log("%s %-8s DNG (%s demosaic): BaselineExposure %+.2f, %d smooth blocks: rms %.2f p99 %.1f max %.1f"
+        % (stem, mode, demosaic, float(rat(50730)[0]), st["n"], st["rms"], st["p99"], st["max"]))
+    return st
+
+
 def find_pairs(inputs):
     tifs = []
     for a in inputs:
@@ -300,7 +346,15 @@ def main(argv=None):
     ap.add_argument("--json", help="write all numbers to this file")
     ap.add_argument("--compare", action="store_true",
                     help="compare your own Lightroom / Camera Raw exports (sRGB, uncropped, full size) with IDC's TIFFs")
+    ap.add_argument("--dng", action="store_true", help="check the converter's own linear DNG export with the Sony look")
+    ap.add_argument("--demosaic", default="bilinear", help="demosaic for --dng (default bilinear)")
     a = ap.parse_args(argv)
+    if a.dng:
+        conv = D.load_converter(a.converter or D.find_converter())
+        v = [validate_dng(conv, tif, srf, a.demosaic)["rms"] for tif, srf in find_pairs(a.inputs)]
+        if v:
+            print("DNG block rms: median %.2f, worst %.2f" % (float(np.median(v)), float(np.max(v))))
+        return 0
     if a.compare:
         if len(a.inputs) % 2:
             ap.error("--compare takes pairs: EXPORT IDC-TIFF ...")

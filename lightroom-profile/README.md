@@ -158,7 +158,10 @@ patch as 180/255/181 where IDC gives 10/255/150. On the near-grey patches of DSC
    (cross terms and gains) per shot, and they change with the WB preset. They are not a smooth
    function of the light: 685 (Fluorescent) is the outlier, and 651, at 3894 K, carries 686's
    Incandescent set. A profile can only blend two HueSatMaps by colour temperature, which leaves
-   0.8–1.1 RMS on 683, 685 and 675.
+   0.7–1.1 RMS on 683 and 685. Fitted to one shot alone, a profile brings that shot's own error
+   against the model from 2.1 to 0.7 (685) and from 1.7 to 0.5 (683), so this is the price of
+   one profile for every shot. A bigger LookTable (32 saturation steps) or more fitting passes
+   fit the training data better but did not get closer to IDC's TIFFs.
 3. **Steep toes.** Saturated cyans and greens with Sony R near 0 sit on a part of IDC's curve
    where R output jumps. On DSC00681, the patch IDC renders 2/255/174 comes out 13/254/174.
 4. **Brightness per shot.** Two things shift brightness from shot to shot:
@@ -168,6 +171,14 @@ patch as 180/255/181 where IDC gives 10/255/150. On the near-grey patches of DSC
    A profile cannot hold either, because grey's value scale must be 1 (`dng_hue_sat_map::SetDelta`). They go into
    `exposure_offset()`: the DNG's BaselineExposure or the sidecar's Exposure. Without it the
    error rises to about 2.2 RMS on 675, 676 and 683, as the "IDC profile" column shows.
+
+   A negative offset is not a plain darkening in Adobe's renderer: for negative exposure the
+   SDK keeps white at white and bends the curve instead, which leaves the highlights of 675
+   (−0.06 EV) and 676 (−0.05 EV) about 1/255 too bright. That is most of their remaining 0.84
+   and 0.70. Since v21.0.8 the converter's DNGs darken such shots in their pixel values, as
+   IDC's digital gain does, and write BaselineExposure 0: 675 and 676 then come to 0.25. The
+   sidecar can only use Exposure. Whether Lightroom's Exposure slider bends the curve the same
+   way is not known yet.
 5. **The IDC model itself.** The converter's floating-point model of IDC's DSP (`render_sony_dsp`)
    misses IDC by 0.19–0.24 on smooth blocks and 0.30–0.83 on patches. It leaves out IDC's 4:2:2
    chroma and its luma filter, which the converter reproduces only in its full-size exports.
@@ -251,13 +262,23 @@ the Sony look*. The converter looks for the two `.dcp` files:
 Such a DNG needs no sidecar. It carries:
 - the whole profile;
 - the white balance set in the converter, as AsShotNeutral;
-- the shot's exposure offset, as BaselineExposure.
+- the shot's exposure offset: as BaselineExposure when it is positive; when it is negative
+  (since v21.0.8), in the pixel values, with BaselineExposure 0. See cause 4 above.
 
-The tags are identical to `build_dcp_tags(cam, mode, neutral=neutral)`'s (checked on three
-shots in both modes). With the IDC demosaic, the DNG also carries IDC's sharp luminance.
+Otherwise the tags are identical to `build_dcp_tags(cam, mode, neutral=neutral)`'s (checked on
+three shots in both modes). With the IDC demosaic, the DNG also carries IDC's sharp luminance.
 
-Rendering v20's linear DNGs (IDC demosaic, embedded look) with `dng_ref.py` gives 0.39 RMS
-median and 0.85 worst against IDC's TIFFs, on the 11 labelled shots' smooth blocks.
+`python3 dcp_validate.py --dng [--demosaic idc] FOLDER` checks this end to end: it exports each
+shot through the converter, reads the DNG back (pixels and tags, including the embedded profile)
+and renders it with `dng_ref.py`. Against IDC's TIFFs, on the 11 labelled shots' smooth blocks:
+
+| Linear DNG with the look | IDC demosaic: median / worst RMS | Bilinear demosaic |
+|---|---|---|
+| v20 to v21.0.7 (negative offsets as BaselineExposure) | 0.39 / 0.85 | 0.50 / 1.07 |
+| v21.0.8 (negative offsets in the pixels) | **0.28 / 0.61** | **0.29 / 1.07** |
+
+One block on DSC00683's chart gets worse (max 10 → 14), a saturated colour where the
+profile is steep; its RMS still drops (0.64 → 0.53).
 
 `build_dcp_tags()` stays in `f828_dcp.py` for other scripts:
 
@@ -320,7 +341,9 @@ python3 f828_dcp.py build --converter path\to\f828_converter.py  path\to\SRF-fol
 
 This needs the converter's PART 1 together with rawpy, numpy and scipy. It reads the camera
 registers and raw data, fits both modes and writes both `.dcp` files next to `f828_dcp.py`
-(or to `--out`). It takes about 2½ minutes and gives the same result each time.
+(or to `--out`). It takes about 2½ minutes and gives the same result each time. The fit follows IDC itself,
+including its colour fade in deep shadows, which converter v21.0.6 and later leave out of their
+own rendering. With converter v21.0.8 the rebuild gives byte-identical profiles.
 
 The chart patch positions it uses are those of the five chart shots, DSC00681–DSC00686.
 Other files contribute pixels and surface colours only.
