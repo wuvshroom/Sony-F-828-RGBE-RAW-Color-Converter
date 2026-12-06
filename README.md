@@ -161,7 +161,6 @@ The colour processor, its output step and IDC's demosaic are compiled with [Numb
 
 - Dark-to-mid flat areas are 0.2-0.5/255 low in the dominant colour on some strongly red or blue shots.
 - The camera profiles for Lightroom Classic are very much a work in progress and not recommended for use.
-- Various UI and visual consistency bugs, as well as some features not applying.
 
 ## License
 
